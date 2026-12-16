@@ -1,0 +1,24 @@
+{
+  "_note": "Model provider entries that are NOT wired into the app. Nothing reads this file yet; no entry here makes any call. Credentials never go in this file.",
+  "providers": [
+    {
+      "id": "ergo",
+      "name": "Ergo (Amazon)",
+      "provider": "aws-bedrock",
+      "enabled": false,
+      "status": "DISABLED: not decided for use",
+      "model_id": null,
+      "region": null,
+      "credentials": "none stored; if enabled, use the standard AWS credential chain (profile or role), never this file",
+      "cost_cap_usd": null,
+      "to_enable": [
+        "operator decision to use Ergo at all",
+        "an AWS account with Bedrock available in a chosen region",
+        "the exact Bedrock model id for Ergo, confirmed in that region",
+        "Bedrock model access granted for that model in the account",
+        "an IAM principal limited to bedrock:InvokeModel (and InvokeModelWithResponseStream if streaming) on that model ARN only",
+        "a decided cost cap and an AWS budget alarm"
+      ]
+    }
+  ]
+}

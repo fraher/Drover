@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Backups and logs
+*.bak
+*.bak-*
+*.log
+client.log
+
+# Local, per-user state (never belongs in the repo)
+*.local
+.env
+
+# OS cruft
+.DS_Store
+
+# Voice models: not redistributed here — downloaded by setup_voice.sh / setup_kokoro.sh
+voices/*.onnx
+voices/*.onnx.json
+
+# User data (kept in ~/.config and ~/.local, never in the repo)
+ideas.json
+# A real settings file lives in ~/.config/herdr-voice/; only config.example.json belongs in the repo.
+/config.json
+synonyms.json
+token
+
+# Internal planning notes (kept locally, not published)
+docs/OPEN_SOURCE_PLAN.md

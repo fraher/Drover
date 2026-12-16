@@ -1,0 +1,6 @@
+{
+  "_note": "Example tools registry. Drover reads your own list from ~/.config/herdr-voice/tools.json (or HV_TOOLS_FILE) if it exists, and falls back to this empty copy. A tool is read-only info unless it has a \"command\": a slash command or phrase that the Run button (or saying \"run <name>\") sends verbatim to the active space for your confirmation. Add an optional \"harness\" (claude, codex or agy) to say which CLI the command is for; Drover then warns before running it in a space that uses a different harness. Status values: draft, approved, in_use, retired.",
+  "tools": [
+    {"id": "example", "name": "Example tool", "status": "draft", "description": "Give a tool a \"command\" to make it runnable, for example \"/foundry:research latest in X\".", "command": null, "harness": null, "last_run": null}
+  ]
+}

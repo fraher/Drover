@@ -1,0 +1,42 @@
+{
+  "_note": "Copy this to ~/.config/herdr-voice/config.json (or set HV_CONFIG_FILE) and edit. You normally never touch this file by hand — the app's Settings panel reads and writes it. Any matching HV_* environment variable overrides the value here. Omit a key to use the built-in default. Defaults are neutral: nothing works against your folders until you add them. No secrets go in this file.",
+
+  "file_roots": [],
+  "_file_roots": "Absolute folders the phone may browse and download from. Empty = file sharing off. Keep the list short; avoid bare ~/Documents (personal papers).",
+
+  "audio_roots": [],
+  "_audio_roots": "Absolute folders to scan for audio a skill just produced ('play the latest'). Empty = off.",
+
+  "parent_agent": "claude",
+  "_parent_agent": "Which assistant represents a space in the selector when a space has more than one. One of: claude, codex, agy.",
+
+  "orchestrator": "",
+  "_orchestrator": "The one space allowed to hear replies from other spaces (its workspace id, e.g. w2). 'none' isolates every space. Blank grants nothing. Prefer Settings > Cross-project access, which lets you pick per project.",
+
+  "port": 8790,
+  "_port": "Local port the server listens on. Needs a restart to change.",
+
+  "public_host": "",
+  "_public_host": "Your private hostname (e.g. a Tailscale name) used only to print the phone link at startup. Needs a restart.",
+
+  "tts": "piper",
+  "_tts": "Default text-to-speech engine: piper or kokoro.",
+
+  "piper_voice": "",
+  "_piper_voice": "Path to a Piper .onnx voice model. Blank uses the bundled voice.",
+
+  "kokoro_voice": "af_heart",
+  "_kokoro_voice": "Kokoro voice to use when the Kokoro engine is selected.",
+
+  "whisper_model": "small.en",
+  "_whisper_model": "faster-whisper model for speech-to-text (small.en, base.en, medium.en, ...). Needs a restart.",
+
+  "whisper_device": "cpu",
+  "_whisper_device": "cpu or cuda (GPU, needs the CUDA libraries). Needs a restart.",
+
+  "whisper_hints": "",
+  "_whisper_hints": "Extra words (project or plugin names) so Whisper spells them right.",
+
+  "news_host": "",
+  "_news_host": "An SSH host you run yourself for the optional daily news briefing. Blank keeps it off."
+}

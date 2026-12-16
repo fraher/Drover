@@ -1,0 +1,4 @@
+# Drover server dependencies (the default Piper voice + faster-whisper transcription).
+# The optional "Natural" Kokoro voice installs separately via setup_kokoro.sh.
+faster-whisper==1.2.1
+piper-tts==1.8.0
