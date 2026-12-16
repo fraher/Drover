@@ -20,15 +20,15 @@ reaches it over your private network.
 
 ## What you need
 
-- **Linux**, with **herdr** installed and running, and at least one workspace open.
+- **Linux**. Drover's server and tests run without herdr, but to talk to agents you need **herdr** installed and running, with at least one workspace open.
 - **An agent CLI** in herdr, such as Claude Code (`claude`), Codex (`codex`), or Antigravity (`agy`). Use your own
   accounts. Drover never signs in for you.
 
 > **Known issue: sign in on the computer itself.** You can't sign in to your agent subscriptions remotely from Drover
 > or your phone. Sign in to each agent (for example, run `claude` and log in) directly on the machine that runs Drover.
 > If a login expires, the token only refreshes after you sign in again at that machine.
-- **A private network** between your computer and your phone. We support [Tailscale](https://tailscale.com). Other
-  VPNs can work too; see [AGENTS.md](AGENTS.md).
+- **A private network** between your computer and your phone. `run.sh` is set up for [Tailscale](https://tailscale.com).
+  Other VPNs can work too; AGENTS.md explains how.
 - **Python 3** and a phone.
 
 ## Getting started
@@ -50,7 +50,7 @@ Drover publicly, and it won't change your network without asking.
 ### Option 2: install it yourself
 
     ./setup.sh     # creates .venv, installs what it needs, downloads the default voice
-    ./run.sh       # starts Drover and serves it over HTTPS on your private network
+    ./run.sh       # starts Drover and serves it over HTTPS on your private network (set up for Tailscale)
 
 The first time, `run.sh` may ask you to run this once: `sudo tailscale set --operator=$USER`. Then open the link it
 prints on your phone. The link pairs your phone, and the app installs to your home screen.
@@ -74,4 +74,5 @@ setting and shows as locked. Some changes need a restart, which the panel marks.
 
 - [docs/REFERENCE.md](docs/REFERENCE.md): how each part works, uploads, voice licensing, and the spaces overview.
 - [SECURITY.md](SECURITY.md): the threat model and how to report a problem.
-- Tests: `./run_tests.sh`.
+- Tests: `./run_tests.sh`. The unit tests always run. The browser checks need Node.js and Playwright, and are skipped
+  with a notice if they aren't installed.
