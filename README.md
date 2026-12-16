@@ -23,6 +23,10 @@ reaches it over your private network.
 - **Linux**, with **herdr** installed and running, and at least one workspace open.
 - **An agent CLI** in herdr, such as Claude Code (`claude`), Codex (`codex`), or Antigravity (`agy`). Use your own
   accounts. Drover never signs in for you.
+
+> **Known issue: sign in on the computer itself.** You can't sign in to your agent subscriptions remotely from Drover
+> or your phone. Sign in to each agent (for example, run `claude` and log in) directly on the machine that runs Drover.
+> If a login expires, the token only refreshes after you sign in again at that machine.
 - **A private network** between your computer and your phone. We support [Tailscale](https://tailscale.com). Other
   VPNs can work too; see [AGENTS.md](AGENTS.md).
 - **Python 3** and a phone.
