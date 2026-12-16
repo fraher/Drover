@@ -76,3 +76,7 @@ setting and shows as locked. Some changes need a restart, which the panel marks.
 - [SECURITY.md](SECURITY.md): the threat model and how to report a problem.
 - Tests: `./run_tests.sh`. The unit tests always run. The browser checks need Node.js and Playwright, and are skipped
   with a notice if they aren't installed.
+
+---
+
+Created by [Fraher AI](https://www.fraher.ai).
