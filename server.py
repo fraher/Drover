@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import tempfile
 import threading
@@ -29,6 +30,150 @@ from urllib.parse import parse_qs, quote, urlparse
 ROOT = Path(__file__).resolve().parent
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 TOKEN_FILE = Path.home() / ".config" / "herdr-voice" / "token"
+
+# ---------------------------------------------------------------- structured event log (diagnostics, no speech)
+# One JSON line per event in ~/.cache/herdr-voice/events.jsonl (override with HV_EVENT_LOG). Only the allowlisted
+# fields below are written, so spoken words, transcripts, prompts, replies, tokens, the pairing key, hostnames and
+# file paths never reach the file. Lines are capped at EVENT_LINE_MAX chars; the file rolls to events.1.jsonl
+# once it passes EVENT_LOG_MAX bytes. Logging never raises: a failed write must not break a request.
+EVENT_LOG_MAX = 5 * 1024 * 1024
+EVENT_LINE_MAX = 300
+EVENT_FIELDS = {"ms", "n", "kb", "code", "route", "cmd", "err", "port", "mode", "state", "online", "why",
+                "filtered", "ok", "complete"}
+_event_lock = threading.Lock()
+_app_version = None
+_herdr_fail_seen = {}
+
+
+def event_log_path():
+    return Path(os.environ.get("HV_EVENT_LOG") or (Path.home() / ".cache" / "herdr-voice" / "events.jsonl"))
+
+
+def app_version():
+    """Git short hash of this checkout, or "unknown". Computed once."""
+    global _app_version
+    if _app_version is None:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                               capture_output=True, text=True, timeout=3)
+            v = r.stdout.strip() if r.returncode == 0 else ""
+            _app_version = v if re.fullmatch(r"[0-9a-f]{4,40}", v) else "unknown"
+        except Exception:  # noqa: BLE001
+            _app_version = "unknown"
+    return _app_version
+
+
+def _clean_event_value(v):
+    if v is None or isinstance(v, bool) or isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return round(v, 1)
+    if isinstance(v, str):
+        return re.sub(r"[^A-Za-z0-9 _.:/-]", "", v)[:40]
+    return None
+
+
+def log_event(name, **fields):
+    """Append one event line. Only EVENT_FIELDS are kept; anything else (text, transcript, prompt...) is dropped.
+    source="phone" marks events relayed from the phone page. Never raises."""
+    try:
+        rec = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "ev": str(name)[:40],
+               "src": str(fields.pop("source", "server"))[:12], "v": app_version()}
+        for k, v in fields.items():
+            if k in EVENT_FIELDS:
+                c = _clean_event_value(v)
+                if c is not None:
+                    rec[k] = c
+        line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+        if len(line) > EVENT_LINE_MAX:
+            line = json.dumps({k: rec[k] for k in ("ts", "ev", "src", "v")} | {"trunc": 1},
+                              separators=(",", ":"))
+        p = event_log_path()
+        with _event_lock:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists() and p.stat().st_size > EVENT_LOG_MAX:
+                os.replace(p, p.with_name(p.stem + ".1" + p.suffix))
+            with p.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def route_name(path):
+    """Route name only, e.g. "/api/audio" for "/api/audio/3f9a.wav?x=1". Never ids, files or queries."""
+    parts = [p for p in (path or "").split("?")[0].split("/") if p]
+    if len(parts) >= 2 and parts[0] == "api":
+        return "/api/" + re.sub(r"[^a-z-]", "", parts[1].lower())[:24]
+    return "/other"
+
+
+def event_summary(limit=50):
+    """Counts per event name and the newest `limit` events (oldest first), from the current and rolled file."""
+    from collections import deque
+    counts, last = {}, deque(maxlen=limit)
+    p = event_log_path()
+    for f in (p.with_name(p.stem + ".1" + p.suffix), p):
+        try:
+            with f.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict):
+                        ev = str(rec.get("ev", "?"))
+                        counts[ev] = counts.get(ev, 0) + 1
+                        last.append(rec)
+        except OSError:
+            continue
+    return {"counts": dict(sorted(counts.items())), "last": list(last)}
+
+
+# Events the phone page may send (POST /api/clientlog) and the only fields each may carry.
+CLIENT_EVENTS = {
+    "page.load": {"online", "mode"},
+    "mic.open": {"mode"},
+    "mic.fail": {"err"},
+    "mic.drop": {"why"},
+    "mic.restart": {"ok"},
+    "visibility": {"state"},
+    "reply.start": {"mode"},
+    "reply.end": {"ms"},
+    "audio.blocked": {"why"},
+    "conn.error": {"code"},
+    "mode.change": {"mode"},
+}
+
+
+def _client_value_ok(k, v):
+    if k in ("online", "ok"):
+        return isinstance(v, bool)
+    if k == "ms":
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 3_600_000
+    if k == "code":
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 599
+    if not isinstance(v, str) or len(v) > 40:
+        return False
+    if k == "mode":
+        return v in ("hold", "tap", "hands", "voice", "chat")
+    if k == "state":
+        return v in ("hidden", "visible")
+    return re.fullmatch(r"[A-Za-z0-9 _.:-]+", v) is not None      # err / why: short tokens only
+
+
+def clean_client_event(e):
+    """The event dict if its name and every field are allowlisted and valid, else None (the request gets a 400)."""
+    if not isinstance(e, dict) or e.get("ev") not in CLIENT_EVENTS:
+        return None
+    allowed = CLIENT_EVENTS[e["ev"]]
+    out = {"ev": e["ev"]}
+    for k, v in e.items():
+        if k == "ev":
+            continue
+        if k not in allowed or not _client_value_ok(k, v):
+            return None
+        out[k] = v
+    return out
 
 # ---------------------------------------------------------------- settings (config file + env + defaults)
 # Every user-facing knob resolves in this order: an environment variable (HV_*) wins, else the value in the
@@ -158,6 +303,12 @@ SETTINGS = [
      "help": "Which assistant represents a space in the selector when a space has more than one. "
              "'none' ignores the assistant type.",
      "default": "claude"},
+    {"key": "auto_trust", "env": "HV_AUTO_TRUST", "type": "str", "restart": False,
+     "group": "Projects", "label": "Auto-accept folder trust", "choices": ["on", "off"],
+     "help": "When a new agent pane asks whether to trust its folder, answer yes for you if another pane of the "
+             "same assistant in the same project already works in that folder or a parent of it. "
+             "Only the folder-trust question is ever answered. You get a notice each time.",
+     "default": "on"},
     {"key": "projects_root", "env": "HV_PROJECTS_ROOT", "type": "folder", "restart": False,
      "group": "Projects", "label": "New projects folder",
      "help": "New project folders are created inside this folder. Blank uses Documents/repos in your home folder.",
@@ -343,7 +494,38 @@ def piper_voice():
         return _piper
 
 
+# Sounds a body makes (cough, sneeze, laugh) and the filler Whisper writes for them. A transcript made only of
+# these words is not speech: it must not start a turn or get a reply. Real words ("yes", "stop", "okay") are not here.
+NON_SPEECH_WORDS = {
+    "cough", "coughing", "coughs", "coughed", "sneeze", "sneezing", "sneezes", "sneezed",
+    "laugh", "laughs", "laughing", "laughed", "sigh", "sighs", "sighing", "sniff", "sniffs",
+    "gasp", "gasps", "throat", "clear", "clears", "clearing", "breathing", "inaudible", "noise",
+    "uh", "um", "uhm", "hmm", "hm", "mm", "mhm", "erm", "er", "ah", "ahem",
+}
+
+
+def _is_non_speech(text: str) -> bool:
+    """True when a transcript is empty or only sound tags / filler, e.g. "(coughing)", "*sneezes*", "[cough]", "uh"."""
+    words = re.sub(r"[^a-z ]", " ", (text or "").lower()).split()
+    return all(w in NON_SPEECH_WORDS for w in words)
+
+
 def transcribe(audio: bytes, suffix: str) -> str:
+    """Timed wrapper: logs transcribe.start / finish (duration, filtered or not, word count). No transcript is logged."""
+    t0 = time.time()
+    stats = {"filtered": False}
+    log_event("transcribe.start", kb=len(audio) // 1024)
+    try:
+        text = _transcribe(audio, suffix, stats)
+    except Exception as e:
+        log_event("transcribe.fail", ms=int((time.time() - t0) * 1000), err=type(e).__name__)
+        raise
+    log_event("transcribe.finish", ms=int((time.time() - t0) * 1000), filtered=stats["filtered"],
+              n=len((text or "").split()))
+    return text
+
+
+def _transcribe(audio: bytes, suffix: str, stats: dict) -> str:
     import numpy as np
     with tempfile.NamedTemporaryFile(suffix=suffix) as f:
         f.write(audio)
@@ -361,6 +543,10 @@ def transcribe(audio: bytes, suffix: str) -> str:
         text = " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.7).strip()
     # Whisper's usual inventions on noise (road hum, a door closing)
     if re.sub(r"[^a-z ]", "", text.lower()).strip() in HALLUCINATIONS:
+        stats["filtered"] = True
+        return ""
+    if _is_non_speech(text):
+        stats["filtered"] = bool(text)
         return ""
     return text
 
@@ -753,6 +939,19 @@ def speakable(md: str) -> str:
 
 
 def herdr(*args, timeout=30):
+    try:
+        return _herdr_call(*args, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        # Log the command name and error class only, at most once a minute per command (the watcher polls every second).
+        cmd = " ".join(a for a in args[:2] if isinstance(a, str) and re.fullmatch(r"[a-z_-]{1,20}", a))
+        now = time.time()
+        if now - _herdr_fail_seen.get(cmd, 0) >= 60:
+            _herdr_fail_seen[cmd] = now
+            log_event("herdr.fail", cmd=cmd, err=type(e).__name__)
+        raise
+
+
+def _herdr_call(*args, timeout=30):
     r = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=timeout)
     out = r.stdout.strip()
     try:
@@ -910,7 +1109,16 @@ def list_agents():
 
 
 def agent_status(pane):
-    return herdr("agent", "get", pane)["agent"].get("agent_status", "unknown")
+    """herdr's view of the pane's agent. One retry on failure, then a plain-words error."""
+    last = None
+    for attempt in range(2):
+        try:
+            return herdr("agent", "get", pane)["agent"].get("agent_status", "unknown")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt == 0:
+                time.sleep(0.5)
+    raise RuntimeError("Couldn't reach the agent to check on it. Try again.") from last
 
 
 def agent_cwd(pane):
@@ -1019,6 +1227,195 @@ def _newest_transcript(cwd, since):
         return None
     files = [p for p in proj.glob("*.jsonl") if p.stat().st_mtime >= since - 2]
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
+# ---- chat history from the Claude session transcript (survives server and herdr restarts; pages read backwards)
+HISTORY_CHUNK = 256 * 1024
+_HIDDEN_PREFIXES = ("<command-", "<local-command-", "<system-reminder>")
+
+
+def _lines_back(path, end):
+    """Complete lines of a file, newest first, as (bytes, start offset). Reads backwards in chunks, so a page of
+    a long transcript costs only the bytes it needs."""
+    with path.open("rb") as fh:
+        fh.seek(0, 2)
+        end = max(0, min(end, fh.tell()))
+        pos, data = end, b""
+        while pos > 0:
+            step = min(HISTORY_CHUNK, pos)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+            i = len(data)
+            while True:
+                j = data.rfind(b"\n", 0, i)
+                if j < 0:
+                    break
+                if i > j + 1:
+                    yield data[j + 1:i], pos + j + 1
+                i = j
+            data = data[:i]              # the front piece continues in the chunk read next
+        if data.strip():
+            yield data, 0
+
+
+def _history_entry(e):
+    """A chat message from one transcript entry: the user's typed/spoken prompts and Claude's visible text.
+    Tool calls and results, helper-agent (sidechain) entries and command noise are skipped."""
+    if e.get("isSidechain") or e.get("isMeta"):
+        return None
+    content = (e.get("message") or {}).get("content", "")
+    if e.get("type") == "user":
+        if isinstance(content, list) and any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
+            return None
+        text, who = _content_text(content).strip(), "You"
+        if not text or text.startswith(_HIDDEN_PREFIXES):
+            return None
+    elif e.get("type") == "assistant" and isinstance(content, list):
+        text = "\n\n".join(c.get("text", "").strip() for c in content
+                           if isinstance(c, dict) and c.get("type") == "text" and c.get("text", "").strip()).strip()
+        if not text:
+            return None
+        who = "agent"
+    else:
+        return None
+    return {"who": who, "text": text[:8000], "t": int(_ts(e) * 1000), "uuid": str(e.get("uuid", ""))[:64]}
+
+
+def _live_claude_sessions(cwd):
+    """Session ids of Claude processes running in this folder that were started with --resume <id>. Reads only
+    process names and command lines; nothing from the sessions themselves."""
+    real, out = os.path.realpath(cwd), []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if os.readlink(f"/proc/{d}/cwd") != real:
+                continue
+            argv = [a.decode(errors="replace") for a in open(f"/proc/{d}/cmdline", "rb").read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv or os.path.basename(argv[0]) != "claude":
+            continue
+        for flag in ("--resume", "-r"):
+            if flag in argv and argv.index(flag) + 1 < len(argv) and UUID_RE.fullmatch(argv[argv.index(flag) + 1]):
+                out.append(argv[argv.index(flag) + 1])
+    return out
+
+
+def _pane_transcript(pane, cwd):
+    """The session file a pane is most likely showing. Usually the one running with --resume in this folder. If
+    several are running there, the one whose text is on the pane's screen; else the newest file in the folder."""
+    if not cwd:
+        return None
+    proj = PROJECTS_DIR / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    if not proj.is_dir():
+        return None
+    files = {p.stem: p for p in proj.glob("*.jsonl") if UUID_RE.fullmatch(p.stem)}
+    live = [s for s in dict.fromkeys(_live_claude_sessions(cwd)) if s in files]
+    if len(live) == 1:
+        return files[live[0]]
+    if len(live) > 1:
+        screen = []
+        try:
+            text = herdr("pane", "read", pane, "--source", "recent-unwrapped", "--lines", "60")
+            if isinstance(text, dict):
+                text = text.get("text") or text.get("content") or ""
+            screen = [ln.strip() for ln in str(text).splitlines() if len(ln.strip()) >= 30]
+        except Exception:  # noqa: BLE001
+            screen = []
+        ranked = sorted(live, key=lambda s: files[s].stat().st_mtime, reverse=True)
+        for s in ranked:
+            blob = "\n".join(m["text"] for m in (_history_entry(e) for e in _tail_entries(files[s])) if m)
+            if screen and any(ln[:60] in blob for ln in screen):
+                return files[s]
+        return files[ranked[0]]
+    return _newest_transcript(cwd, 0)
+
+
+SESSIONS_INDEX = Path(os.environ.get("HV_SESSIONS_INDEX", str(Path.home() / ".cache" / "herdr-voice" / "sessions.json")))
+_sessions_lock = threading.Lock()
+
+
+def note_session(pane, cwd, path):
+    """Server-side index of the Claude sessions the app has shown: one record per session id with its folder, the
+    herdr pane it was seen in, and first/last seen times. Metadata only; the conversation stays in the session file.
+    Rewritten only when the pane or folder changes or the record is over an hour old."""
+    if path is None:
+        return
+    sid, now = path.stem, time.time()
+    with _sessions_lock:
+        try:
+            data = json.loads(SESSIONS_INDEX.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        old = data.get(sid) or {}
+        if old.get("pane") == pane and old.get("cwd") == cwd and now - old.get("last_seen", 0) < 3600:
+            return
+        data[sid] = {"cwd": cwd, "pane": pane, "file": str(path), "last_seen": now,
+                     "first_seen": old.get("first_seen", now)}
+        SESSIONS_INDEX.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SESSIONS_INDEX.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        tmp.replace(SESSIONS_INDEX)
+
+
+def _session_index():
+    try:
+        data = json.loads(SESSIONS_INDEX.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def open_session(sid):
+    """Continue an indexed Claude session in a new herdr pane, with no UI in the app. Refuses to start a second
+    process on a session that is already running (two writers on one session file). Returns a plain status."""
+    if not UUID_RE.fullmatch(sid or ""):
+        raise ValueError("bad session id")
+    rec = _session_index().get(sid)
+    if not rec or not rec.get("cwd"):
+        raise ValueError("session is not in the index yet (open its history in the app once)")
+    cwd = rec["cwd"]
+    if sid in _live_claude_sessions(cwd):
+        return {"state": "running", "session": sid, "cwd": cwd}
+    agents = herdr("agent", "list")["agents"]
+    ws = next((a["workspace_id"] for a in agents if a.get("cwd") == cwd), None)
+    if ws is None and rec.get("pane"):
+        try:
+            ws = herdr("pane", "get", rec["pane"])["pane"]["workspace_id"]
+        except Exception:  # noqa: BLE001
+            ws = None                       # the recorded pane is gone; the folder is still known
+    if ws is None:
+        raise ValueError("no herdr workspace to open it in")
+    name = "resume-" + sid[:8]
+    herdr("agent", "start", name, "--workspace", ws, "--cwd", cwd, "--no-focus", "--", "claude", "--resume", sid)
+    return {"state": "started", "session": sid, "cwd": cwd, "workspace": ws, "name": name}
+
+
+def history_page(path, before=None, limit=30):
+    """One page of a session transcript, in time order. `next` is the byte offset to pass back as `before` for
+    the page before this one (None when the start of the transcript was reached)."""
+    if path is None:
+        return {"messages": [], "next": None, "session": None}
+    size = path.stat().st_size
+    end = size if before is None else max(0, min(int(before), size))
+    msgs, cursor, stopped = [], None, False
+    for line, off in _lines_back(path, end):
+        cursor = off
+        try:
+            m = _history_entry(json.loads(line))
+        except ValueError:
+            m = None
+        if m:
+            msgs.append(m)
+        if len(msgs) >= limit:
+            stopped = True
+            break
+    msgs.reverse()
+    return {"messages": msgs, "next": cursor if stopped and cursor and cursor > 0 else None, "session": path.stem}
 
 
 TOOL_ACTIVITY = {
@@ -1561,33 +1958,52 @@ _FOOTER = re.compile(r"(Enter to (confirm|select)|Esc to (cancel|exit)|to naviga
 _OPT = re.compile(r"^(\s*)(❯\s+)?(?:(\d+)\.\s+)?(\S.*)$")
 
 
-def read_prompt(pane):
-    """Parse the dialog an agent is blocked on: {question, options, selected} or None."""
+def _visible_text(pane):
+    """The pane's visible screen text (last 60 lines)."""
     raw = herdr("pane", "read", pane, "--source", "visible", "--lines", "60")
     if isinstance(raw, dict):
         raw = raw.get("text") or raw.get("content") or ""
-    lines = [l.replace("│", " ").rstrip() for l in str(raw).splitlines()]
-    foot = max((i for i, l in enumerate(lines) if _FOOTER.search(l)), default=None)
+    return str(raw)
+
+
+def read_prompt(pane):
+    """Parse the dialog an agent is blocked on: {question, options, selected} or None."""
+    return parse_prompt(_visible_text(pane))
+
+
+def parse_prompt(text, marks="❯", footer=_FOOTER):
+    """Parse a dialog from screen text: {question, options, selected} or None. `marks` are the selection-marker
+    characters and `footer` the key-hint pattern; the defaults are Claude Code's, which read_prompt uses."""
+    r = _parse_prompt(text, marks, footer)
+    return r[0] if r else None
+
+
+def _parse_prompt(text, marks, footer):
+    """(prompt, lines, first option line) or None. Shared by parse_prompt and the folder-trust matcher."""
+    opt_re = _OPT if marks == "❯" else re.compile(r"^(\s*)([%s]\s+)?(?:(\d+)\.\s+)?(\S.*)$" % re.escape(marks))
+    lines = [l.replace("│", " ").rstrip() for l in str(text).splitlines()]
+    foot = max((i for i, l in enumerate(lines) if footer.search(l)), default=None)
     if foot is not None:
-        sel = max((i for i in range(foot) if re.match(r"^\s*❯\s+\S", lines[i])), default=None)
+        sel = max((i for i in range(foot) if re.match(r"^\s*[%s]\s+\S" % re.escape(marks), lines[i])), default=None)
     else:                             # no key hints: only trust a numbered "❯ 1." style menu
         foot = len(lines)
-        sel = max((i for i in range(foot) if re.match(r"^\s*❯\s+\d+\.\s", lines[i])), default=None)
+        sel = max((i for i in range(foot) if re.match(r"^\s*[%s]\s+\d+\.\s" % re.escape(marks), lines[i])),
+                  default=None)
     if sel is None:
         return None
-    m = _OPT.match(lines[sel])
+    m = opt_re.match(lines[sel])
     col = len(m.group(1)) + len(m.group(2) or "")       # column where option text starts
     numbered = bool(m.group(3))
 
     def is_opt(l):
-        mm = _OPT.match(l)
+        mm = opt_re.match(l)
         if not mm or "─" in l:
             return False
         c = len(mm.group(1)) + len(mm.group(2) or "")
         return c == col and (bool(mm.group(3)) == numbered)
 
     def label(l):
-        return _OPT.match(l).group(4).strip()
+        return opt_re.match(l).group(4).strip()
 
     lo = sel
     i = sel - 1
@@ -1612,7 +2028,7 @@ def read_prompt(pane):
         qs = [l for l in above if "?" in l]
         q = (re.findall(r"[^.?!]*\?", qs[-1])[-1].strip() if qs else (above[-1] if above else ""))
     opts = [re.sub(r"\s*\((esc|shift\+tab|tab)\)\s*$", "", o) for o in opts]
-    return {"question": q[:300], "options": opts[:9], "selected": sel_idx}
+    return {"question": q[:300], "options": opts[:9], "selected": sel_idx}, lines, lo
 
 
 def choose(pane, n):
@@ -1626,6 +2042,473 @@ def choose(pane, n):
         time.sleep(0.08)
     herdr("pane", "send-keys", pane, "Enter")
     return {"ok": True, "chose": p["options"][n]}
+
+# ---------------------------------------------------------------- folder-trust dialogs answered for the user
+# A new agent pane can stop on its harness's folder-trust dialog ("Quick safety check: Is this a project you created
+# or one you trust?"). When another pane of the SAME harness in the SAME herdr workspace is already past its own
+# trust dialog and works in that folder or a parent of it, Drover answers "yes, trust" for the user, then says so in
+# the space's chat. Everything fails closed: unknown wording, an extra option, a folder that cannot be resolved or a
+# selection that cannot be confirmed leaves the dialog for the user. No other prompt is ever answered here, and no
+# harness settings file is read or written. Off with the auto_trust setting. See SECURITY.md.
+TRUST_MARKS = "❯›>"                       # selection markers: Claude Code and agy use ❯, Codex uses ›
+TRUST_FOOTER = re.compile(_FOOTER.pattern + r"|enter\s+confirm|press enter to continue", re.I)
+# Per harness: the trust question (searched in the lines above the menu) and the exact option labels. The menu must
+# hold exactly one "yes" label and otherwise only "no" labels. Claude's repository and worktree variants ("Yes, I
+# trust this folder and its repository", "Yes, trust every listed worktree") are deliberately not listed.
+TRUST_DIALOGS = {
+    "claude": [{"ask": r"quick safety check: is this a project you created or one you trust\?",
+                "yes": ("Yes, I trust this folder",), "no": ("No, exit",)}],
+    "agy": [{"ask": r"do you trust the contents of this project\?",
+             "yes": ("Yes, I trust this folder",), "no": ("No, exit",)}],
+    "codex": [{"ask": r"trust this folder\? codex can read, edit, and run files here",
+               "yes": ("Trust and continue",), "no": ("Open restricted",)},
+              {"ask": r"do you trust the contents of this directory\?",
+               "yes": ("Yes, continue",), "no": ("No, quit",)}],
+}
+TRUSTED_STATES = ("idle", "done", "working")    # a pane in one of these is past its own trust dialog
+TRUST_CHECK_STATES = ("blocked", "unknown")     # only these panes' screens are read
+TRUST_READ_EVERY = 3.0                          # seconds between screen reads of one pane
+TRUST_COOLDOWN = 60.0                           # a pane is answered at most once a minute
+_trust_seen = {}                                # pane -> when its screen was last read
+_trust_done = {}                                # pane -> when its trust dialog was last answered
+_trust_said = {}                                # pane -> last "left for the user" reason logged
+
+
+def _squash(lines):
+    return re.sub(r"\s+", " ", " ".join(l.strip() for l in lines if l.strip()))
+
+
+def _shown_path(text, pattern):
+    """The path the dialog prints after `pattern`: None if the phrase is absent, "" if it is there but unreadable."""
+    if not re.search(pattern, text, re.I):
+        return None
+    m = re.search(pattern + r":?\s+([~/]\S*)", text, re.I)
+    return m.group(1).rstrip(".,;:") if m and "…" not in m.group(1) else ""
+
+
+def match_trust_dialog(harness, text):
+    """The folder-trust dialog on this screen, or None: {harness, options, selected, yes, workspace, repository}.
+    `yes` is the index of the trust option. workspace/repository are the folders the dialog prints (None if not
+    printed, "" if printed but unreadable)."""
+    harness = (harness or "").lower()
+    specs = TRUST_DIALOGS.get(harness)
+    r = _parse_prompt(text, TRUST_MARKS, TRUST_FOOTER) if specs else None
+    if not r:
+        return None
+    p, lines, lo = r
+    above = _squash(lines[max(0, lo - 25):lo])
+    opts = [o.strip() for o in p["options"]]
+    for spec in specs:
+        if not re.search(spec["ask"], above, re.I):
+            continue
+        yes = [i for i, o in enumerate(opts) if o in spec["yes"]]
+        if len(yes) != 1 or any(o not in spec["no"] for i, o in enumerate(opts) if i != yes[0]):
+            continue
+        return {"harness": harness, "options": opts, "selected": p["selected"], "yes": yes[0],
+                "workspace": _shown_path(above, r"accessing workspace"),
+                "repository": _shown_path(above, r"part of the repository at")}
+    return None
+
+
+def _trust_folder(raw):
+    """An absolute, existing folder with symlinks and .. resolved, or None."""
+    try:
+        p = Path(str(raw or "").strip()).expanduser()
+        if not str(raw or "").strip() or not p.is_absolute():
+            return None
+        p = p.resolve(strict=True)
+        return p if p.is_dir() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _within(child, parent):
+    return child == parent or parent in child.parents
+
+
+def trusted_candidates(blocked, agents):
+    """[(agent, folder)] that may vouch for the blocked pane's folder, nearest folder first: same workspace, same
+    harness, a different pane past its own trust dialog, working in that folder or a parent of it, inside the home
+    folder and not the home folder itself."""
+    harness = (blocked.get("agent") or "").lower()
+    ws, b, home = blocked.get("workspace_id"), _trust_folder(blocked.get("cwd")), _trust_folder(HOME)
+    if not ws or not b or not home or harness not in TRUST_DIALOGS:
+        return []
+    out = []
+    for a in agents:
+        if a.get("pane_id") == blocked.get("pane_id") or a.get("workspace_id") != ws:
+            continue
+        if (a.get("agent") or "").lower() != harness or a.get("agent_status") not in TRUSTED_STATES:
+            continue
+        t = _trust_folder(a.get("cwd"))
+        if t and t != home and home in t.parents and _within(b, t):
+            out.append((a, t))
+    return sorted(out, key=lambda x: -len(x[1].parts))
+
+
+def trust_plan(blocked, match, candidates):
+    """(plan, None) when the dialog may be accepted, else (None, reason)."""
+    b = _trust_folder(blocked.get("cwd"))
+    if match["workspace"] is not None and _trust_folder(match["workspace"]) != b:
+        return None, "the dialog names a different folder"
+    repo = None
+    if match["repository"] is not None:
+        repo = _trust_folder(match["repository"])
+        if not repo or not _within(b, repo):
+            return None, "the dialog names a repository Drover cannot check"
+    for a, t in candidates:
+        if repo and not _within(repo, t):
+            continue
+        try:
+            if match_trust_dialog(match["harness"], _visible_text(a["pane_id"])):
+                continue                      # that pane is itself at a trust dialog
+        except Exception:  # noqa: BLE001
+            continue
+        return {"pane": blocked["pane_id"], "workspace": blocked.get("workspace_id"), "harness": match["harness"],
+                "folder": b, "trusted_pane": a["pane_id"], "trusted_folder": t, "match": match}, None
+    return None, "no pane of the same harness in this project trusts the folder"
+
+
+def accept_trust(plan, waits=(0.3, 0.5, 0.8)):
+    """Move the selection to the trust option, re-read the screen, and press Enter only if the same dialog is shown
+    with that option selected. True if Enter was sent."""
+    pane, m = plan["pane"], plan["match"]
+    d = m["yes"] - m["selected"]
+    for _ in range(abs(d)):
+        herdr("pane", "send-keys", pane, "Down" if d > 0 else "Up")
+        time.sleep(0.08)
+    for w in waits:
+        time.sleep(w)
+        now = match_trust_dialog(plan["harness"], _visible_text(pane))
+        if now and now["options"] == m["options"] and now["selected"] == now["yes"]:
+            herdr("pane", "send-keys", pane, "Enter")
+            return True
+    print(f"trust: could not confirm the selection in {pane}; Enter not sent, left for the user", flush=True)
+    return False
+
+
+def _tilde(p):
+    home = _trust_folder(HOME)
+    return "~/" + str(p.relative_to(home)) if home and home in p.parents else str(p)
+
+
+def note_trust(plan, agents):
+    """Log the acceptance and raise a notice event in the workspace's space (shown under "App", spoken like other
+    unsolicited events)."""
+    name = AGENT_NAMES.get(plan["harness"], plan["harness"])
+    same = plan["folder"] == plan["trusted_folder"]
+    print(f"trust: accepted the folder-trust prompt in {plan['pane']} ({plan['harness']}) for {plan['folder']}; "
+          f"{plan['trusted_pane']} in the same workspace already works in {plan['trusted_folder']}", flush=True)
+    ws = plan["workspace"]
+    label = ws
+    try:
+        label = next((w.get("label") or ws for w in herdr("workspace", "list")["workspaces"]
+                      if w.get("workspace_id") == ws), ws)
+    except Exception:  # noqa: BLE001
+        pass
+    space = next((a["pane_id"] for a in parent_agents([a for a in agents if a.get("workspace_id") == ws])),
+                 plan["pane"])
+    reply = (f"Drover accepted the folder-trust prompt for {name} in pane {plan['pane']} (`{_tilde(plan['folder'])}`), "
+             f"because pane {plan['trusted_pane']} in this project already runs {name} in "
+             f"`{_tilde(plan['trusted_folder'])}`{' (the same folder)' if same else ', a parent folder'}. "
+             f"Turn this off in Settings, under Your projects.")
+    speech = (f"I trusted the {plan['folder'].name} folder for {name} in {label}, because another {name} pane there "
+              f"already works in {'that folder' if same else 'a parent folder'}.")
+    with _events_lock:
+        eid = uuid.uuid4().hex
+        EVENTS[eid] = {"id": eid, "pane": space, "workspace": ws, "speech": speech, "reply": reply,
+                       "created": time.time(), "audio": None, "notice": True}
+    return eid
+
+
+def trust_check(a, agents, now=None):
+    """Check one agent pane against the rule and answer its folder-trust dialog if the rule allows. Returns the
+    accepted plan or None. Shared by the startup/fallback scan (trust_tick) and the event handlers."""
+    if cfg("auto_trust") != "on":
+        return None
+    now = time.time() if now is None else now
+    pane, harness = a.get("pane_id"), (a.get("agent") or "").lower()
+    if harness not in TRUST_DIALOGS or a.get("agent_status") not in TRUST_CHECK_STATES:
+        return None
+    if now - _trust_done.get(pane, -1e9) < TRUST_COOLDOWN or now - _trust_seen.get(pane, -1e9) < TRUST_READ_EVERY:
+        return None
+    _trust_seen[pane] = now
+    cands = trusted_candidates(a, agents)
+    if not cands:
+        return None
+    try:
+        m = match_trust_dialog(harness, _visible_text(pane))
+        if not m:
+            return None
+        plan, why = trust_plan(a, m, cands)
+        if not plan:
+            if _trust_said.get(pane) != why:
+                _trust_said[pane] = why
+                print(f"trust: left the folder-trust prompt in {pane} for the user: {why}", flush=True)
+            return None
+        _trust_done[pane] = time.time()          # one attempt a minute, confirmed or not
+        if accept_trust(plan):
+            _trust_said.pop(pane, None)
+            note_trust(plan, agents)
+            return plan
+    except Exception as e:  # noqa: BLE001
+        print(f"trust: check of {pane} failed: {e}", flush=True)
+    return None
+
+
+def trust_tick(agents, now=None):
+    """One pass over herdr's agent list. Returns the plans that were accepted."""
+    if cfg("auto_trust") != "on":
+        return []
+    now = time.time() if now is None else now
+    done = []
+    for a in agents:
+        with _trust_lock:
+            plan = trust_check(a, agents, now)
+        if plan:
+            done.append(plan)
+    return done
+
+
+# ---- what triggers a check: herdr's event stream, not a poll
+# Trust dialogs appear only when an agent starts, so Drover listens to herdr's socket API instead of polling it:
+#   * one long-lived subscription to pane.agent_detected / pane.closed / pane.exited (herdr allows status
+#     subscriptions only per pane, so this is how new agent panes are found);
+#   * for each newly detected claude, codex or agy pane, a short-lived per-pane subscription to
+#     pane.agent_status_changed (plus, for codex, pane.output_matched on its trust wording, because herdr may not
+#     flag a Codex trust dialog as blocked). A change to "blocked" (or the codex match) reads that pane's screen
+#     and applies the rule above, unchanged. The first idle, working or done status means the pane is past its
+#     trust dialog: its watch ends and the pane is never read again until herdr detects a new agent in it.
+#   * one full scan (trust_tick over `herdr agent list`) when the subscription starts, to catch panes that were
+#     already blocked, and again after each reconnect.
+# If the subscription fails or drops, Drover reconnects with backoff and scans every TRUST_FALLBACK_EVERY seconds
+# until it is back. Every check is a code check: no model is ever asked.
+TRUST_FALLBACK_EVERY = 60.0      # seconds between scans while the event subscription is down
+TRUST_BACKOFF_MAX = 60.0         # longest wait between reconnect attempts
+TRUST_WATCH_FOR = 600.0          # a new pane's startup watch ends after this long, whatever its status
+TRUST_LIST_FRESH = 5.0           # an agent list this recent is reused when a new pane's watch starts
+TRUST_SUBSCRIPTIONS = [{"type": "pane.agent_detected"}, {"type": "pane.closed"}, {"type": "pane.exited"}]
+TRUST_CODEX_MATCH = r"(?i)(trust this folder\?|do you trust the contents of this directory\?)"
+_trust_lock = threading.Lock()   # one check at a time: scans and event handlers never answer the same pane twice
+_trust_past = set()              # panes seen idle, working or done since their agent started: never read again
+_trust_watching = {}             # pane -> threading.Event that ends its startup watch
+_trust_list = [0.0, []]          # [when, agents] of the last `herdr agent list`
+
+
+def herdr_socket_path():
+    return os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config" / "herdr" / "herdr.sock")
+
+
+class HerdrSubscription:
+    """One `events.subscribe` stream on herdr's socket (newline-delimited JSON). herdr closes the connection if a
+    second request is sent on it, so each set of subscriptions has its own connection."""
+
+    def __init__(self, subscriptions, timeout=5.0, path=None):
+        self._buf = b""
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path or herdr_socket_path())
+            req = {"id": "drover-" + uuid.uuid4().hex[:8], "method": "events.subscribe",
+                   "params": {"subscriptions": subscriptions}}
+            self.sock.sendall((json.dumps(req) + "\n").encode())
+            first = self.next(timeout)
+            if first is None:
+                raise TimeoutError("no reply to events.subscribe")
+            if (first.get("result") or {}).get("type") != "subscription_started":
+                raise RuntimeError("events.subscribe was refused")
+        except BaseException:
+            self.close()
+            raise
+
+    def next(self, wait=5.0):
+        """The next message as a dict, or None if none arrived within `wait` seconds. Raises ConnectionError when
+        herdr closes the stream and RuntimeError on an error message."""
+        while b"\n" not in self._buf:
+            self.sock.settimeout(wait)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                return None
+            if not chunk:
+                raise ConnectionError("herdr closed the event stream")
+            self._buf += chunk
+        line, self._buf = self._buf.split(b"\n", 1)
+        msg = json.loads(line.decode("utf-8", "replace") or "{}")
+        if isinstance(msg, dict) and "error" in msg:
+            raise RuntimeError(str((msg["error"] or {}).get("code", "error")))
+        return msg if isinstance(msg, dict) else {}
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _trust_agents(fresh=True):
+    """herdr's agent list; with fresh=False a list fetched in the last TRUST_LIST_FRESH seconds is reused."""
+    if not fresh and time.time() - _trust_list[0] < TRUST_LIST_FRESH:
+        return _trust_list[1]
+    agents = herdr("agent", "list")["agents"]
+    _trust_list[:] = [time.time(), agents]
+    return agents
+
+
+def trust_scan():
+    """One full scan of herdr's agent list (at startup, after a reconnect, and every minute while the event
+    subscription is down). Returns the accepted plans."""
+    if cfg("auto_trust") != "on":
+        return []
+    try:
+        return trust_tick(_trust_agents())
+    except Exception as e:  # noqa: BLE001
+        print(f"trust: scan failed: {type(e).__name__}", flush=True)
+        return []
+
+
+def _trust_check_pane(pane, agents):
+    a = next((x for x in agents if x.get("pane_id") == pane), None)
+    if a is None:
+        return None
+    with _trust_lock:
+        return trust_check(a, agents)
+
+
+def trust_on_status(pane, status):
+    """A pane in its startup watch changed status. Returns "past" (idle, working or done: the watch ends),
+    "checked" (blocked: its screen was checked against the rule) or "ignored"."""
+    if status in TRUSTED_STATES:
+        _trust_past.add(pane)
+        return "past"
+    if status != "blocked" or pane in _trust_past or cfg("auto_trust") != "on":
+        return "ignored"
+    try:
+        _trust_check_pane(pane, _trust_agents())
+    except Exception as e:  # noqa: BLE001
+        print(f"trust: check of {pane} failed: {type(e).__name__}", flush=True)
+    return "checked"
+
+
+def trust_on_output(pane):
+    """Codex's trust wording appeared in a codex pane still in its startup watch."""
+    if pane in _trust_past or cfg("auto_trust") != "on":
+        return "ignored"
+    try:
+        _trust_check_pane(pane, _trust_agents())
+    except Exception as e:  # noqa: BLE001
+        print(f"trust: check of {pane} failed: {type(e).__name__}", flush=True)
+    return "checked"
+
+
+def _event_kind(msg):
+    return str(msg.get("event") or "").replace(".", "_")
+
+
+def trust_watch_pane(pane, harness, stop, subscribe=None, clock=time.time):
+    """The startup watch of one new agent pane: react to its status changes (and, for codex, to its trust wording)
+    until it is past startup, closes, or TRUST_WATCH_FOR has passed."""
+    subs = [{"type": "pane.agent_status_changed", "pane_id": pane}]
+    if harness == "codex":
+        subs.append({"type": "pane.output_matched", "pane_id": pane, "source": "visible",
+                     "match": {"type": "regex", "value": TRUST_CODEX_MATCH}})
+    subscribe = subscribe or HerdrSubscription
+    sub = None
+    try:
+        sub = subscribe(subs)        # fails at once if the pane is already gone (e.g. a replayed old event)
+        # herdr sends no initial status, so look once in case the pane was blocked before the watch started
+        try:
+            a = next((x for x in _trust_agents(fresh=False) if x.get("pane_id") == pane), None)
+        except Exception:  # noqa: BLE001
+            a = None
+        if a is not None and trust_on_status(pane, a.get("agent_status")) == "past":
+            return
+        end = clock() + TRUST_WATCH_FOR
+        while not stop.is_set() and clock() < end and pane not in _trust_past:
+            msg = sub.next(wait=min(5.0, max(0.1, end - clock())))
+            if not msg:
+                continue
+            kind, data = _event_kind(msg), msg.get("data") or {}
+            if kind == "pane_agent_status_changed" and data.get("pane_id", pane) == pane:
+                if trust_on_status(pane, data.get("agent_status")) == "past":
+                    return
+            elif kind == "pane_output_matched" and data.get("pane_id", pane) == pane:
+                trust_on_output(pane)
+    except Exception:  # noqa: BLE001
+        pass                         # pane gone or stream closed: nothing left to watch
+    finally:
+        if sub is not None:
+            sub.close()
+        if _trust_watching.get(pane) is stop:
+            _trust_watching.pop(pane, None)
+
+
+def trust_on_event(msg, start_watch=None):
+    """Handle one message of the long-lived subscription. herdr replays recent events when a subscription starts,
+    so a replayed detection simply starts a watch that ends at once (pane gone, or already idle/working/done)."""
+    kind, data = _event_kind(msg), msg.get("data") or {}
+    pane = data.get("pane_id")
+    if not pane:
+        return None
+    if kind in ("pane_closed", "pane_exited"):
+        stop = _trust_watching.pop(pane, None)
+        if stop:
+            stop.set()
+        _trust_past.discard(pane)                 # herdr reuses pane ids
+        for d in (_trust_seen, _trust_done, _trust_said):
+            d.pop(pane, None)
+        return "closed"
+    if kind == "pane_agent_detected":
+        harness = (data.get("agent") or "").lower()
+        if harness not in TRUST_DIALOGS or cfg("auto_trust") != "on" or pane in _trust_watching:
+            return None
+        _trust_past.discard(pane)                 # a new agent in this pane: a new startup
+        stop = _trust_watching[pane] = threading.Event()
+        (start_watch or (lambda p, h, s: threading.Thread(target=trust_watch_pane, args=(p, h, s),
+                                                          daemon=True).start()))(pane, harness, stop)
+        return "watching"
+    return None
+
+
+def trust_watcher(subscribe=None, sleep=None, stop=None, clock=time.time):
+    """Listens to herdr's events for agent panes that may be blocked on a folder-trust dialog (see above). Runs a
+    full scan when the subscription starts; if it fails or drops, reconnects with backoff and scans every
+    TRUST_FALLBACK_EVERY seconds meanwhile."""
+    subscribe = subscribe or (lambda: HerdrSubscription(TRUST_SUBSCRIPTIONS))
+    sleep = sleep or (lambda s: time.sleep(s))
+    stop = stop or threading.Event()
+    backoff, down, last_scan = 1.0, False, None
+    while not stop.is_set():
+        try:
+            sub = subscribe()
+        except Exception as e:  # noqa: BLE001
+            if not down:
+                down = True
+                print(f"trust: herdr event subscription unavailable ({type(e).__name__}); scanning every "
+                      f"{TRUST_FALLBACK_EVERY:.0f} s until it is back", flush=True)
+            if last_scan is None or clock() - last_scan >= TRUST_FALLBACK_EVERY:
+                last_scan = clock()
+                trust_scan()
+            sleep(backoff)
+            backoff = min(backoff * 2, TRUST_BACKOFF_MAX)
+            continue
+        if down:
+            down = False
+            print("trust: herdr event subscription restored; folder-trust checks are event-driven again", flush=True)
+        backoff = 1.0
+        last_scan = clock()
+        trust_scan()                              # startup scan; after a reconnect, catches what was missed
+        try:
+            while not stop.is_set():
+                msg = sub.next(wait=5.0)
+                if msg:
+                    trust_on_event(msg)
+        except Exception as e:  # noqa: BLE001
+            down = True
+            print(f"trust: herdr event subscription dropped ({type(e).__name__}); reconnecting, scanning every "
+                  f"{TRUST_FALLBACK_EVERY:.0f} s until it is back", flush=True)
+        finally:
+            sub.close()
 
 # ---------------------------------------------------------------- latest finished audio (plugin artifacts, repos)
 # Where to look for audio a skill produced. Set in the Settings panel / config file (audio_roots) or override
@@ -1663,7 +2546,46 @@ def latest_audio():
 
 JOBS = {}
 PANE_JOBS = {}            # pane -> job id of the task currently running there
+# Finished replies are also written to disk, so a server restart does not lose a reply the phone has not
+# picked up yet (JOBS lives only in memory). Kept for REPLY_KEEP_S after they finish.
+REPLY_KEEP_S = 30 * 60
+REPLY_STORE = Path.home() / ".cache" / "herdr-voice" / "replies.json"
+_reply_store_lock = threading.Lock()
+
+
+def _read_reply_store():
+    try:
+        data = json.loads(REPLY_STORE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_finished_reply(job):
+    """Keep a finished chat reply (text only, no audio) for REPLY_KEEP_S, on disk as well as in memory."""
+    if job.get("state") != "ready" or job.get("reply_source") == "pending" or not (job.get("reply") or job.get("speech")):
+        return
+    rec = {k: job.get(k) for k in ("id", "pane", "workspace", "created", "reply", "speech", "reply_source", "state")}
+    rec["finished"] = time.time()
+    with _reply_store_lock:
+        kept = {k: v for k, v in _read_reply_store().items() if rec["finished"] - v.get("finished", 0) <= REPLY_KEEP_S}
+        kept[job["id"]] = rec
+        REPLY_STORE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = REPLY_STORE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(kept))
+        tmp.replace(REPLY_STORE)
+
+
+def restore_finished_replies():
+    """At startup: put recent finished replies back into JOBS so /api/job/<id> and /api/replies serve them again."""
+    now = time.time()
+    with _reply_store_lock:
+        for jid, v in _read_reply_store().items():
+            if now - v.get("finished", 0) <= REPLY_KEEP_S and jid not in JOBS:
+                JOBS[jid] = dict(v, audio=b"")
 ACTIVE = ("sending", "thinking", "blocked")
+REPLY_WAIT_LIMIT = int(os.environ.get("HV_REPLY_WAIT", "180"))   # seconds a chat reply waits before it reports "still working"
+REPLY_PENDING_TEXT = "The agent is still working. I'll tell you when it's done."
 _jobs_lock = threading.Lock()
 
 
@@ -1688,6 +2610,8 @@ def type_into(pane, text, voice=False):
 
 def run_job(job_id, pane):
     job = JOBS[job_id]
+    run_t0 = time.time()
+    log_event("reply.start", mode="voice" if job.get("voice") else "chat")
     try:
         cwd = agent_cwd(pane)
         was_busy = agent_status(pane) in ("working", "blocked")
@@ -1700,8 +2624,13 @@ def run_job(job_id, pane):
         last_act = 0
         last_tcheck = 0
         bg = False
+        timed_out = False
         while True:
             time.sleep(1)
+            if not job.get("interrupted") and not job.get("cancel") and time.time() - t0 > REPLY_WAIT_LIMIT:
+                # Bounded wait: answer now and keep watching the pane; the late reply goes out as an event.
+                timed_out = True
+                break
             st = agent_status(pane)
             job["agent_status"] = st
             job["elapsed"] = round(time.time() - t0)
@@ -1747,8 +2676,17 @@ def run_job(job_id, pane):
             if job.get("cancel"):
                 job.update(state="cancelled")
                 return
-            if time.time() - t0 > 3600:
-                raise RuntimeError("Timed out after an hour waiting for the agent.")
+        if timed_out:
+            job["background_pending"] = True
+            BG_PENDING[pane] = {"since": t0, "until": time.time() + 3600, "poll": 0.0, "bg": True}
+            with _jobs_lock:
+                if PANE_JOBS.get(pane) == job_id:
+                    PANE_JOBS.pop(pane)
+            job.update(state="synthesizing", reply=REPLY_PENDING_TEXT, reply_source="pending", pending=True,
+                       speech=REPLY_PENDING_TEXT)
+            job["audio"] = synthesize(REPLY_PENDING_TEXT)
+            job["state"] = "ready"
+            return
         job["background_pending"] = bg
         # Background work may keep going (and herdr's status is unreliable about it), so keep
         # watching this pane's transcript for later wake-up replies for a while.
@@ -1796,6 +2734,11 @@ def run_job(job_id, pane):
     except Exception as e:  # noqa: BLE001
         job.update(state="error", error=str(e))
     finally:
+        log_event("reply.finish", ms=int((time.time() - run_t0) * 1000), state=str(job.get("state", ""))[:12])
+        try:
+            save_finished_reply(job)
+        except OSError:
+            pass                              # a full or read-only cache must not break the reply itself
         FINISHING.discard(pane)
         with _jobs_lock:
             if PANE_JOBS.get(pane) == job_id:
@@ -2283,12 +3226,17 @@ def _poll_background(agents):
 
 def watcher():
     track = {}            # pane -> {"start": epoch, "covered": bool, "idle_polls": int}
+    down = 0              # consecutive failed polls of herdr; logged as one events.reconnect when it recovers
     while True:
         time.sleep(1)
         try:
             agents = herdr("agent", "list")["agents"]
         except Exception:  # noqa: BLE001
+            down += 1
             continue
+        if down:
+            log_event("events.reconnect", n=down)
+            down = 0
         agents = parent_agents(agents)          # child panes raise no events; their parent carries the space
         _poll_background(agents)
         for a in agents:
@@ -3096,6 +4044,184 @@ def set_idea_status(idea_id, status):
 
 
 
+# ---------------------------------------------------------------- usage quotas
+# Read-only usage panel data. Only fixed notes and numbers leave this section: never file paths,
+# account IDs, emails, tokens or prompt text.
+
+QUOTA_LOOKBACK_SECONDS = 30 * 24 * 3600   # scan session files modified in the last 30 days
+QUOTA_MAX_FILES = 50                      # newest N files per provider
+QUOTA_TAIL_BYTES = 256 * 1024             # only the end of each file is read
+
+
+def _quota_tail_lines(path):
+    """Last QUOTA_TAIL_BYTES of a JSONL file as raw lines (the first, possibly cut, line is dropped)."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        start = max(0, size - QUOTA_TAIL_BYTES)
+        fh.seek(start)
+        data = fh.read()
+    lines = data.split(b"\n")
+    return lines[1:] if start > 0 else lines
+
+
+def _quota_recent_files(root, now):
+    """Newest JSONL files under root (by mtime), capped at QUOTA_MAX_FILES and the lookback window."""
+    root = Path(root)
+    if not root.is_dir():
+        return None
+    found = []
+    for p in root.rglob("*.jsonl"):
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime <= QUOTA_LOOKBACK_SECONDS:
+            found.append((mtime, p))
+    found.sort(key=lambda t: t[0], reverse=True)
+    return [p for _, p in found[:QUOTA_MAX_FILES]]
+
+
+def _quota_find(obj, key):
+    """First value stored under `key` anywhere inside a parsed JSON object, or None."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            hit = _quota_find(v, key)
+            if hit is not None:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj:
+            hit = _quota_find(v, key)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _quota_iso(ts):
+    try:
+        return datetime.datetime.fromtimestamp(float(ts), tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _quota_percent(v):
+    try:
+        return round(min(100.0, max(0.0, float(v))), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _quota_codex_label(minutes, fallback):
+    try:
+        m = int(minutes)
+    except (TypeError, ValueError):
+        return fallback
+    if m == 300:
+        return "5-hour"
+    if m == 10080:
+        return "Weekly"
+    if m % 1440 == 0:
+        return f"{m // 1440}-day"
+    if m % 60 == 0:
+        return f"{m // 60}-hour"
+    return f"{m}-minute"
+
+
+def codex_quota(root=None, now=None):
+    """Codex: last rate_limits record in the newest session file that has one (primary = 5h, secondary = weekly)."""
+    now = time.time() if now is None else now
+    base = Path(root) if root is not None else Path.home() / ".codex" / "sessions"
+    files = _quota_recent_files(base, now)
+    if files is None:
+        return {"name": "Codex", "available": False, "windows": [], "note": "no Codex sessions found on this machine"}
+    for f in files:
+        rl = None
+        for raw in reversed(_quota_tail_lines(f)):
+            if b'"rate_limits"' not in raw:
+                continue
+            try:
+                rl = _quota_find(json.loads(raw), "rate_limits")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(rl, dict):
+                break
+            rl = None
+        if rl is None:
+            continue
+        windows = []
+        for role, fallback in (("primary", "5-hour"), ("secondary", "Weekly")):
+            w = rl.get(role)
+            if not isinstance(w, dict):
+                continue
+            windows.append({"label": _quota_codex_label(w.get("window_minutes"), fallback),
+                            "used_percent": _quota_percent(w.get("used_percent")),
+                            "resets_at": _quota_iso(w.get("resets_at")),
+                            "status": None})
+        if not windows:
+            continue
+        return {"name": "Codex", "available": True, "windows": windows, "note": "from local Codex session data"}
+    return {"name": "Codex", "available": False, "windows": [], "note": "no recent data"}
+
+
+_CLAUDE_WINDOW_LABELS = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_opus": "Weekly (Opus)",
+                         "seven_day_sonnet": "Weekly (Sonnet)"}
+
+
+def claude_quota(root=None, now=None):
+    """Claude: newest rate_limit_info record (status + reset time only, no percentage)."""
+    now = time.time() if now is None else now
+    base = Path(root) if root is not None else PROJECTS_DIR
+    files = _quota_recent_files(base, now)
+    if files is None:
+        return {"name": "Claude", "available": False, "windows": [], "note": "no Claude sessions found on this machine"}
+    for f in files:
+        info = None
+        for raw in reversed(_quota_tail_lines(f)):
+            if b'"rate_limit_info"' not in raw:
+                continue
+            try:
+                info = _quota_find(json.loads(raw), "rate_limit_info")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(info, dict):
+                break
+            info = None
+        if info is None:
+            continue
+        status = str(info.get("status") or "")[:20] or None
+        rtype = str(info.get("rateLimitType") or "")
+        label = _CLAUDE_WINDOW_LABELS.get(rtype, rtype.replace("_", " ")[:24] or "Limit")
+        resets = _quota_iso(info.get("resetsAt"))
+        # A "rejected" record only means the limit is hit until its reset time. After that it is stale.
+        try:
+            still_hit = status == "rejected" and float(info.get("resetsAt") or 0) > time.time()
+        except (TypeError, ValueError):
+            still_hit = False
+        note = "limit reached" if still_hit else "no limit reached in the latest record"
+        if status == "rejected" and not still_hit:
+            status = "reset"
+        return {"name": "Claude", "available": True, "note": note,
+                "windows": [{"label": label, "used_percent": None, "resets_at": resets, "status": status}]}
+    return {"name": "Claude", "available": False, "windows": [], "note": "no recent data"}
+
+
+def antigravity_quota():
+    return {"name": "Antigravity", "available": False, "windows": [], "note": "not available yet"}
+
+
+def quotas_doc():
+    providers = []
+    for fn in (codex_quota, claude_quota, antigravity_quota):
+        try:
+            providers.append(fn())
+        except Exception:  # noqa: BLE001 - one provider's failure must not hide the others
+            providers.append({"name": fn.__name__.split("_")[0].capitalize(), "available": False,
+                              "windows": [], "note": "could not read usage data"})
+    return {"providers": providers}
+
+
 # ---------------------------------------------------------------- http
 
 
@@ -3110,6 +4236,8 @@ class Handler(BaseHTTPRequestHandler):
         return "hv" in c and secrets.compare_digest(c["hv"].value, TOKEN)
 
     def _send(self, code, body, ctype="application/json", headers=None):
+        if code == 500:
+            log_event("http.500", route=route_name(getattr(self, "path", "")))
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
         elif isinstance(body, str):
@@ -3203,6 +4331,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, (ROOT / "static" / "v3.html").read_bytes(), "text/html; charset=utf-8",
                               {"Content-Security-Policy": PAGE_CSP, "X-Content-Type-Options": "nosniff",
                                "Referrer-Policy": "no-referrer"})
+        if url.path == "/api/events/summary":    # read-only: event counts and the last 50 events (no speech is ever logged)
+            return self._send(200, event_summary())
         if url.path == "/api/acks":
             return self._send(200, ack_manifest(q.get("engine", [None])[0]))
         m = re.fullmatch(r"/api/ack/([a-z0-9]+)\.wav", url.path)
@@ -3268,6 +4398,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, review_board())
             except Exception as e:  # noqa: BLE001
                 return self._send(500, {"error": str(e)})
+        if url.path == "/api/quotas":             # usage panel: per-provider windows, no paths or account data
+            try:
+                return self._send(200, quotas_doc())
+            except Exception as e:  # noqa: BLE001
+                return self._send(500, {"error": str(e)})
         if url.path == "/api/overview":
             try:
                 return self._send(200, overview())
@@ -3280,10 +4415,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "unknown restart job"})
             return self._send(200, {k: j.get(k) for k in ("id", "pane", "state", "detail", "flags")})
         if url.path == "/api/agents":
+            # herdr can be briefly unavailable (e.g. right after a restart): report that as a flag, not a 500.
+            # The send itself is outside the try, so a client that hung up is not reported as a server error.
             try:
-                return self._send(200, {"agents": list_agents()})
+                agents, err = list_agents(), None
             except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": str(e)})
+                agents, err = [], str(e) or type(e).__name__
+            return self._send(200, {"agents": agents, "error": err})
         if url.path in ("/api/news", "/api/news.mp3"):
             try:
                 news = latest_news()
@@ -3323,12 +4461,33 @@ class Handler(BaseHTTPRequestHandler):
             for kind, store in (("job", JOBS), ("event", EVENTS)):
                 for k, v in list(store.items()):
                     if v.get("pane") == pane and v.get("state", "ready") == "ready" and v.get("speech") and v.get("reply_source") != "interrupt" \
+                            and not v.get("notice") \
                             and (best is None or v.get("created", 0) > best[0]):
                         best = (v.get("created", 0), kind, k, v)
             if not best:
                 return self._send(404, {"error": "none"})
             return self._send(200, {"id": best[2], "kind": best[1], "speech": best[3]["speech"][:2000],
                                     "url": ("/api/audio/" if best[1] == "job" else "/api/event-audio/") + best[2] + ".wav"})
+        if url.path == "/api/history":           # one page of a pane's Claude conversation, older pages on request
+            pane = q.get("pane", [""])[0]
+            if not re.fullmatch(r"[\w:.-]{1,40}", pane):
+                return self._send(400, {"error": "bad pane"})
+            try:
+                before = q.get("before", [None])[0]
+                before = int(before) if before not in (None, "") else None
+                limit = min(max(int(q.get("limit", ["30"])[0]), 1), 100)
+            except (ValueError, TypeError):
+                return self._send(400, {"error": "bad paging values"})
+            try:
+                cwd = agent_cwd(pane)
+                path = _pane_transcript(pane, cwd)
+                try:
+                    note_session(pane, cwd, path)          # index for later use; never blocks the page
+                except OSError:
+                    pass
+                return self._send(200, history_page(path, before, limit))
+            except Exception as e:  # noqa: BLE001
+                return self._send(500, {"error": str(e) or type(e).__name__})
         if url.path == "/api/replies":           # finished replies for a pane since T, so a reload back-fills the chat log
             pane = q.get("pane", [""])[0]
             try:
@@ -3368,15 +4527,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"error": "unauthorized"})
         url = urlparse(self.path)
         try:
-            if url.path == "/api/clientlog":    # temporary voice diagnostic: phone reports what the mic tap did
+            if url.path == "/api/session/open":  # continue an indexed session in a new pane; no UI in the app
                 try:
                     data = json.loads(self._body() or b"{}")
-                    line = datetime.datetime.now().strftime("%H:%M:%S") + " " + json.dumps(data, ensure_ascii=False)
-                    (ROOT / "client.log").open("a").write(line + "\n")
-                    print("CLIENTLOG", line, flush=True)
-                except Exception as e:
-                    print("clientlog error", e, flush=True)
-                return self._send(200, {"ok": True})
+                except ValueError:
+                    return self._send(400, {"error": "bad json"})
+                try:
+                    return self._send(200, open_session(str((data or {}).get("session", ""))))
+                except ValueError as e:
+                    return self._send(409, {"error": str(e)})
+            if url.path == "/api/clientlog":    # phone event log: {"events": [...]}, allowlisted names and fields only
+                try:
+                    data = json.loads(self._body() or b"{}")
+                except ValueError:
+                    return self._send(400, {"error": "bad json"})
+                items = data.get("events") if isinstance(data, dict) else None
+                if not isinstance(items, list) or not 1 <= len(items) <= 20:
+                    return self._send(400, {"error": "expected 1 to 20 events"})
+                cleaned = [clean_client_event(e) for e in items]
+                if any(c is None for c in cleaned):
+                    return self._send(400, {"error": "unknown event or field"})
+                for c in cleaned:
+                    name = c.pop("ev")
+                    log_event(name, source="phone", **c)
+                return self._send(200, {"ok": True, "n": len(cleaned)})
             if url.path == "/api/transcribe":
                 ctype = self.headers.get("Content-Type", "")
                 suffix = ".mp4" if "mp4" in ctype or "m4a" in ctype else ".webm" if "webm" in ctype else ".wav"
@@ -3385,7 +4559,9 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 suffix = ".mp4" if "mp4" in ctype or "m4a" in ctype else ".webm" if "webm" in ctype else ".wav"
                 text = transcribe(self._body(), suffix)
-                return self._send(200, {"text": text, **classify_turn(text)})
+                verdict = classify_turn(text)
+                log_event("turn.check", complete=verdict["complete"])
+                return self._send(200, {"text": text, **verdict})
             if url.path == "/api/upload":
                 n = int(self.headers.get("Content-Length", "0"))
                 if n > UPLOAD_MAX_REQUEST or n > UPLOAD_MAX + 1024:
@@ -3620,10 +4796,13 @@ def main():
     seed_config_if_missing()
     threading.Thread(target=lambda: (whisper(), piper_voice()), daemon=True).start()
     threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=trust_watcher, daemon=True).start()      # folder-trust dialogs (auto_trust setting)
     threading.Thread(target=upload_janitor, daemon=True).start()
     threading.Thread(target=ack_manifest, daemon=True).start()      # warm the quick-reply bank
     threading.Thread(target=lambda: [(time.sleep(60), _kokoro.reap_idle()) for _ in iter(int, 1)], daemon=True).start()
+    restore_finished_replies()
     srv = ThreadingHTTPServer(("127.0.0.1", int(cfg("port"))), Handler)
+    log_event("server.start", port=int(cfg("port")))
     host = cfg("public_host")
     print(f"herdr-voice listening on http://127.0.0.1:{int(cfg('port'))}", flush=True)
     print("cross-space access: every space is isolated unless granted in Settings", flush=True)

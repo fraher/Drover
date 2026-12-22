@@ -204,6 +204,33 @@ rule picks the next one on the next refresh. A space with one pane behaves as be
 pick for each project: *Own project only* (the default), *Selected projects* (tick the ones it may hear from), or
 *All projects*. Nothing is granted automatically, and the project that launched Drover has no special access.
 
+## Folder-trust prompts
+
+A new agent pane can stop on its harness's folder-trust dialog (Claude Code: "Quick safety check: Is this a project
+you created or one you trust?"). Drover answers it **yes** for you when another pane of the same harness in the same
+herdr workspace is already past its own trust dialog and works in that folder or a parent of it, inside your home
+folder and not the home folder itself. It navigates to the yes option, checks the selection on screen, then presses
+Enter; it logs a line to the server log and posts a notice under **App** in that project's chat, spoken like other
+unsolicited replies. Anything unfamiliar (other wording, an extra option, a repository-wide or worktree-wide trust
+variant, a folder it cannot resolve) is left for you.
+
+Drover does not poll for this. It subscribes to herdr's event stream (`events.subscribe` on herdr's socket,
+`$HERDR_SOCKET_PATH`): when herdr detects a new Claude Code, Codex or Antigravity pane, Drover watches that pane's
+status until it is first idle, working or done. Only a change to **blocked** makes Drover read that pane's screen
+and apply the rule; once the pane is past startup it is not read again. Codex panes are also watched for Codex's
+trust question on screen, since herdr may not mark that dialog as blocked. Drover scans herdr's agent list once
+when the subscription starts, to catch panes that were already blocked. If the subscription fails or drops, the
+server log says so, Drover reconnects with growing waits (up to a minute) and scans once a minute until it is back,
+then logs that too. All of this is plain code; no model is asked.
+
+Patterns: Claude Code ("Yes, I trust this folder" / "No, exit"), Antigravity ("Do you trust the contents of this
+project?", same labels) and Codex ("Trust this folder?" with "Trust and continue" / "Open restricted", or the older
+"Do you trust the contents of this directory?" with "Yes, continue" / "No, quit"). The Antigravity and Codex patterns
+come from their installed binaries and herdr's detection rules rather than from live captures. herdr does not flag a
+Codex trust dialog as blocked, so for Codex Drover relies on the on-screen match above; a Codex dialog that herdr
+reports as idle is left for you. Turn the feature off with the
+**Auto-accept folder trust** setting or `HV_AUTO_TRUST=off`. The security rule is in [SECURITY.md](../SECURITY.md).
+
 ## Spaces overview
 
 Tap **Spaces** next to Voice / Chat only (it shows a red count when a space is blocked), or say "spaces overview" or

@@ -107,7 +107,7 @@ falling back to hints in the screen text, and finally to "thinking it over".
 ### Requirement: Last reply endpoint
 
 `GET /api/last-reply?pane=<id>` SHALL return the newest ready job or event for that pane that has speech and
-whose reply source is not `interrupt`, as `{id, kind, speech (first 2000 chars), url}` where `url` is the
+whose reply source is not `interrupt` and that is not one of Drover's own notices, as `{id, kind, speech (first 2000 chars), url}` where `url` is the
 audio path for that job or event. When none exists the response SHALL be 404 `{"error": "none"}`.
 
 #### Scenario: Reload repeats the last reply

@@ -10,6 +10,9 @@
   "parent_agent": "claude",
   "_parent_agent": "Which assistant represents a space in the selector when a space has more than one. One of: claude, codex, agy.",
 
+  "auto_trust": "on",
+  "_auto_trust": "on or off. When on, a pane blocked on its agent's folder-trust prompt is answered yes if another pane of the same agent in the same herdr workspace already works in that folder or a parent of it (inside your home folder). Only that prompt is ever answered; each time you get a notice. See SECURITY.md.",
+
   "orchestrator": "",
   "_orchestrator": "The one space allowed to hear replies from other spaces (its workspace id, e.g. w2). 'none' isolates every space. Blank grants nothing. Prefer Settings > Cross-project access, which lets you pick per project.",
 

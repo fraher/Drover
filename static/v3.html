@@ -123,6 +123,9 @@ if ('serviceWorker' in navigator) {
     color: rgb(var(--rgb)); text-shadow: 0 0 24px rgba(var(--rgb), .45);
   }
   .caption { color: var(--muted); font-size: 14px; min-height: 21px; text-align: center; margin-top: 2px; padding: 0 10px; }
+  .mic-restart { min-height: 44px; min-width: 44px; padding: 0 20px; margin: 8px auto 0; border-radius: 22px; border: 1px solid rgba(255,255,255,.28); background: rgba(255,255,255,.08); color: inherit; font: 600 15px system-ui, sans-serif; align-items: center; justify-content: center; }
+  .mic-restart:active { background: rgba(255,255,255,.16); }
+  .mic-restart:disabled { opacity: .6; }
 
   /* exchange */
   .exchange {
@@ -514,6 +517,24 @@ if ('serviceWorker' in navigator) {
   body.v3menu .modes .tbtns button { width: 100%; display: flex; align-items: center; gap: 10px;
     justify-content: flex-start; text-align: left; }
   .tbtns button .mi { font-size: 16px; line-height: 1; }
+  /* --- usage quota pop-up (Usage in the ••• menu) --- */
+  #usagePanel { display: none; position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.6); }
+  #usagePanel.open { display: block; }
+  .usage-card { background: var(--panel); color: var(--text); max-width: 560px; margin: 8vh auto 0; border-radius: 14px;
+    padding: 16px; font: 15px/1.45 system-ui; max-height: 84vh; overflow: auto; box-sizing: border-box;
+    width: calc(100% - 24px); border: 1px solid var(--panel-border); }
+  .usage-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .usage-close { background: none; border: 0; color: inherit; font-size: 24px; line-height: 1; padding: 4px 8px; min-width: 40px; min-height: 40px; }
+  .usage-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 10px; }
+  .usage-col { border: 1px solid var(--panel-border); border-radius: 10px; padding: 10px; min-width: 0; }
+  .usage-col h3 { margin: 0 0 6px; font: 700 15px system-ui; }
+  .usage-win { margin: 8px 0; }
+  .usage-win .lbl { font-size: 13px; color: var(--muted); }
+  .usage-bar { height: 10px; border-radius: 6px; background: #14142a; overflow: hidden; margin: 4px 0; }
+  .usage-bar i { display: block; height: 100%; background: rgb(var(--rgb)); border-radius: 6px; }
+  .usage-win .pct { font-weight: 600; }
+  .usage-win .reset { font-size: 12px; color: var(--muted); }
+  .usage-na { font-size: 13px; color: var(--muted); }
 
 </style>
 </head>
@@ -558,6 +579,7 @@ if ('serviceWorker' in navigator) {
     </div>
     <div class="state-word" id="stateWord">Ready</div>
     <div class="caption" id="caption">Hold the orb to talk</div>
+    <button type="button" class="mic-restart" id="micRestartBtn" style="display:none">Restart mic</button>
   </div>
 
   <div class="exchange" id="exchange"></div>
@@ -585,7 +607,7 @@ if ('serviceWorker' in navigator) {
   </form>
 
   <div class="modes">
-    <div class="tbtns" style="display:flex;gap:8px;justify-content:center;margin-top:8px"><button id="toolsBtn" style="background:#3a4a9a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#128295;</span>Tools</button><button id="ideasBtn" style="background:#5a3a8a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#128161;</span>Ideas</button><button id="reviewBtn" style="background:#2a6a5a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#9989;</span>Review</button></div>
+    <div class="tbtns" style="display:flex;gap:8px;justify-content:center;margin-top:8px"><button id="toolsBtn" style="background:#3a4a9a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#128295;</span>Tools</button><button id="ideasBtn" style="background:#5a3a8a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#128161;</span>Ideas</button><button id="reviewBtn" style="background:#2a6a5a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#9989;</span>Review</button><button id="usageBtn" aria-haspopup="dialog" style="background:#3a5a6a;color:#fff;border:0;border-radius:999px;padding:10px 14px;font:14px system-ui"><span class="mi">&#128202;</span>Usage</button></div>
   </div>
 
   <div class="controls">
@@ -716,6 +738,7 @@ if ('serviceWorker' in navigator) {
     $('stateWord').textContent = word || WORDS[st];
     $('caption').textContent = cap;
     $('liveBadge').classList.toggle('on', micOk() && S.mode === 'hands' && !S.muted);
+    $('micRestartBtn').style.display = micNeedsRestart() ? 'inline-flex' : 'none';
   }
   let flashTimer;
   function flash(msg, ms = 3000) { S.flash = msg; render(); clearTimeout(flashTimer); flashTimer = setTimeout(() => { S.flash = null; render(); }, ms); }
@@ -734,9 +757,31 @@ if ('serviceWorker' in navigator) {
     return !userBusy();
   }
   // fetch with a deadline: after backgrounding iOS can leave a request hanging forever, which would freeze a polling loop.
+  // Diagnostics: small events (names and short codes only, never speech or text) batched to /api/clientlog.
+  // At most one request per 5 s; a failed request is dropped, never retried.
+  // The first flush waits 5 s after load: a request fired during the boot/reload churn is left pending in headless tests.
+  const evQ = []; let evTimer = null, evSentAt = Date.now();
+  function evMode() { return S.chatOnly ? 'chat' : S.mode === 'hands' ? 'hands' : 'voice'; }
+  function logEv(ev, f = {}) {
+    try {
+      evQ.push(Object.assign({ ev }, f)); if (evQ.length > 50) evQ.shift();
+      if (!evTimer) evTimer = setTimeout(sendEvents, Math.max(0, 5000 - (Date.now() - evSentAt)));
+    } catch {}
+  }
+  function sendEvents() {
+    evTimer = null; if (!evQ.length) return;
+    const batch = evQ.splice(0, 20); evSentAt = Date.now();
+    try { fetch('/api/clientlog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events: batch }) }).catch(() => {}); } catch {}
+    if (evQ.length && !evTimer) evTimer = setTimeout(sendEvents, 5000);
+  }
   async function fetchT(url, opts = {}, ms = 10000) {
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
-    try { return await fetch(url, Object.assign({}, opts, { signal: ctl.signal })); } finally { clearTimeout(timer); }
+    try {
+      const r = await fetch(url, Object.assign({}, opts, { signal: ctl.signal }));
+      if (!r.ok) logEv('conn.error', { code: r.status });
+      return r;
+    } catch (e) { logEv('conn.error', { code: 0 }); throw e; }
+    finally { clearTimeout(timer); }
   }
 
   function discardCtx() {                          // a closed / unusable context: throw it away, the next ensureAudio() builds a new one
@@ -756,12 +801,14 @@ if ('serviceWorker' in navigator) {
       outHP = ac.createBiquadFilter(); outHP.type = 'highpass'; outHP.frequency.value = 90; outHP.Q.value = 0.5;
       outHP.connect(outAnalyser);
       outGain = ac.createGain(); outGain.connect(outHP);
-      ac.onstatechange = () => { render(); if (ac && ac.state !== 'running' && !document.hidden) { try { ac.resume().catch(() => {}); } catch {} } };
+      ac.onstatechange = () => { render(); if (ac && ac.state !== 'running' && !document.hidden && !S.chatOnly) { try { ac.resume().catch(() => {}); } catch {} } };
     }
-    if (ac.state !== 'running') { try { ac.resume().catch(() => {}); } catch {} }
+    // In chat-only mode nothing plays, so never start the output: a running context takes over the phone's audio (Spotify stops).
+    if (ac.state !== 'running' && !S.chatOnly) { try { ac.resume().catch(() => {}); } catch {} }
   }
   // iOS wants a sound started from a user gesture before it lets a page play; a silent one-sample buffer re-arms that.
   function unlockAudio() {
+    if (S.chatOnly || !ac) return;                   // chat-only: a sound here would take the phone's audio session
     try { const s = ac.createBufferSource(); s.buffer = ac.createBuffer(1, 1, 22050); s.connect(ac.destination); s.start(0); } catch {}
   }
   const audioRunning = () => !!ac && ac.state === 'running';
@@ -987,7 +1034,7 @@ if ('serviceWorker' in navigator) {
   }
   async function playJob(id) {
     try { await playRemote(`/api/audio/${id}.wav`, (S.speechById || {})[id] || ''); }
-    catch (e) { S.error = 'Could not play audio: ' + (e.message || e); render(); }
+    catch (e) { logEv('audio.blocked', { why: e && e.name === 'NotAllowedError' ? 'autoplay' : 'play' }); S.error = 'Could not play audio: ' + (e.message || e); render(); }
   }
   // "Repeat": replay the last reply from memory, immediately, locally. Falls back to the server's cached audio
   // (e.g. after a reload), never to a new request to the agent.
@@ -1076,6 +1123,7 @@ if ('serviceWorker' in navigator) {
   // The mic died under us (iOS took it, a track ended, no samples arriving): reset every flag that depends on it.
   let reopening = false, lastReopen = -1e9;
   function micLost(why) {
+    logEv('mic.drop', { why: String(why).slice(0, 40) });
     const was = S.capturing;
     closeMic();                                      // also clears capturing / buffers
     if (was) flash('The mic dropped. Say that again.', 4000);
@@ -1102,6 +1150,7 @@ if ('serviceWorker' in navigator) {
       catch (e) { gum.then(st => st.getTracks().forEach(t => t.stop())).catch(() => {}); throw e; }   // late arrival: don't leak the mic
     } catch (e) {
       micStream = null;
+      logEv('mic.fail', { err: e && e.message === 'timeout' ? 'Timeout' : String((e && e.name) || 'Error').slice(0, 40) });
       S.error = e && e.message === 'timeout' ? 'The microphone did not start. Tap the orb to try again.' : 'Microphone blocked. Allow mic access for this page in Safari settings.';
       render(); return false;
     }
@@ -1112,6 +1161,7 @@ if ('serviceWorker' in navigator) {
       t.onunmute = () => render();
     });
     lastPcmAt = performance.now(); S.micDown = false;
+    logEv('mic.open', { mode: evMode() });
     micSrc = ac.createMediaStreamSource(micStream);
     sink = ac.createGain(); sink.gain.value = 0; sink.connect(ac.destination);
     // Capture on the audio thread (AudioWorklet). The old main-thread ScriptProcessor
@@ -1143,6 +1193,32 @@ if ('serviceWorker' in navigator) {
     keepAwake();
     render();
   }
+
+  // "Restart mic" button: shown when the mic has dropped. Hands-free with no live stream, a dead stream, or S.micDown.
+  function micNeedsRestart() {
+    if (S.muted || S.chatOnly) return false;
+    if (S.micDown) return true;
+    return micStream ? !micTracksOk() : S.mode === 'hands';
+  }
+  // Full reset from a tap: must start openMic() synchronously inside the click (iOS needs the user gesture).
+  function restartMic(e) {
+    const btn = $('micRestartBtn');
+    if (e) e.preventDefault();
+    btn.disabled = true; btn.textContent = 'Restarting…';
+    ensureAudio(); S.error = null;
+    closeMic();                                     // stop and close any dead stream, clears capturing/buffers
+    stopPlayback();                                 // no-op when nothing is playing
+    reopening = false; lastReopen = -1e9; speakDucked = false;
+    S.micDown = false;
+    const opened = openMic();                       // called before any await so the gesture still counts
+    opened.then(ok => {
+      logEv('mic.restart', { ok: !!(ok && micStream) });
+      if (ok && micStream) { S.micDown = false; flash('Mic restarted', 3000); }
+      else { S.micDown = true; if (!S.error) S.error = 'Mic did not restart. Tap Restart mic to try again.'; }
+    }).catch(err => { logEv('mic.restart', { ok: false }); S.micDown = true; S.error = 'Mic restart failed: ' + (err && err.message || err); })
+      .finally(() => { btn.disabled = false; btn.textContent = 'Restart mic'; render(); });
+  }
+  $('micRestartBtn').addEventListener('click', restartMic);
 
   function onPCM(x) {
     const ms = x.length / ac.sampleRate * 1000;
@@ -1751,7 +1827,42 @@ if ('serviceWorker' in navigator) {
 
   // Chat history is kept per agent pane in localStorage so a reload doesn't lose it.
   const LOG_MAX = 150, LOG_TEXT_MAX = 8000;
-  function loadLog() { S.log = store.get('chat:' + S.pane, []); if (!Array.isArray(S.log)) S.log = []; renderLog(); }
+  function loadLog() { S.log = store.get('chat:' + S.pane, []); if (!Array.isArray(S.log)) S.log = []; renderLog(); histLoad(false); }
+  // ---- history: the pane's Claude conversation, read from its session transcript a page at a time.
+  // The newest page loads when a pane opens; older pages load as you scroll up. Local entries (replies still
+  // arriving, lines the transcript does not have yet) are shown too, minus any the transcript already holds.
+  let hist = { pane: null, msgs: [], next: null, more: false, busy: false, seq: 0 };
+  async function histLoad(older) {
+    const pane = S.pane;
+    if (!pane) return;
+    if (!older || hist.pane !== pane) hist = { pane, msgs: [], next: null, more: true, busy: false, seq: hist.seq + 1 };
+    if (hist.busy || !hist.more) return;
+    const seq = hist.seq; hist.busy = true;
+    try {
+      const url = '/api/history?pane=' + encodeURIComponent(pane) + '&limit=30' + (older && hist.next != null ? '&before=' + hist.next : '');
+      const r = await fetchT(url, {}, 8000);
+      if (!r.ok || seq !== hist.seq) return;
+      const j = await r.json();
+      if (seq !== hist.seq) return;
+      const have = new Set(hist.msgs.map(m => m.uuid));
+      hist.msgs = (j.messages || []).filter(m => !have.has(m.uuid)).concat(hist.msgs);
+      hist.next = j.next; hist.more = j.next != null;
+    } catch {} finally { if (seq === hist.seq) hist.busy = false; }
+    if (seq === hist.seq && pane === S.pane) {
+      const ex = $('exchange'), before = ex.scrollHeight, top = ex.scrollTop;
+      renderLog();
+      if (older) ex.scrollTop = top + (ex.scrollHeight - before);              // keep what you were reading in place
+      if (hist.more && ex.scrollHeight <= ex.clientHeight + 40) histLoad(true); // a short page: fill the screen
+    }
+  }
+  // Merged view: transcript history, then local entries the transcript does not already hold, in time order.
+  function chatView() {
+    const pane = S.pane;
+    const hs = (hist.pane === pane ? hist.msgs : []).map(m => ({ who: m.who === 'You' ? 'You' : agentLabel(pane), text: m.text, t: m.t, hist: true }));
+    const local = S.log.filter(m => !hs.some(h => (h.who === 'You') === (m.who === 'You') && h.text === m.text && Math.abs((h.t || 0) - (m.t || 0)) < 600000));
+    return hs.concat(local).sort((a, b) => (a.t || 0) - (b.t || 0));
+  }
+  $('exchange').addEventListener('scroll', () => { if ($('exchange').scrollTop < 80 && hist.more && !hist.busy) histLoad(true); });
   function saveLog() {
     let l = S.log.slice(-LOG_MAX);
     for (let i = 0; i < 6; i++) {            // shrink if storage is full
@@ -1782,7 +1893,8 @@ if ('serviceWorker' in navigator) {
   }
   function renderLog() {
     const ex = $('exchange'); ex.innerHTML = '';
-    for (const m of S.log) {
+    const view = chatView();
+    for (const m of view) {
       const d = document.createElement('div'); d.className = 'msg ' + (m.who === 'You' ? 'you' : 'agent');
       d.innerHTML = '<div class="who"></div><div class="body"></div>';
       d.querySelector('.who').textContent = m.who + (m.t ? ' \u00b7 ' + new Date(m.t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
@@ -1794,16 +1906,16 @@ if ('serviceWorker' in navigator) {
     }
     // Tap-to-replay on the newest spoken reply: plays the audio kept in memory, no new request.
     const msgs = ex.children;
-    for (let i = S.log.length - 1; i >= 0; i--) {
-      const m = S.log[i];
-      if (m.who === 'You' || ['Voices', 'Audio', 'News'].includes(m.who) || !msgs[i]) continue;
+    for (let i = view.length - 1; i >= 0; i--) {
+      const m = view[i];
+      if (m.hist || m.who === 'You' || ['Voices', 'Audio', 'News'].includes(m.who) || !msgs[i]) continue;   // replay needs the audio in memory: local replies only
       const b = document.createElement('button'); b.type = 'button'; b.className = 'rp'; b.textContent = '\u25B6 Replay'; b.setAttribute('aria-label', 'Replay this reply');
       b.addEventListener('click', e => { e.stopPropagation(); ensureAudio(); if (!S.capturing) repeatLast(); });
       msgs[i].querySelector('.who').appendChild(b);
       break;
     }
     ex.scrollTop = ex.scrollHeight;
-    const chatty = S.log.length > 0;
+    const chatty = view.length > 0;
     if (chatty !== document.body.classList.contains('chatty')) { document.body.classList.toggle('chatty', chatty); resize(); }
   }
   // Always writes to the log of the pane the message belongs to (`pane`), never to "whatever is selected now".
@@ -1813,8 +1925,12 @@ if ('serviceWorker' in navigator) {
     const e = { who, text: String(text).slice(0, LOG_TEXT_MAX), t: Date.now() };
     if (rid) e.rid = rid;                                                                       // server reply id, for reload de-dup
     if (att && att.length) e.att = att.map(a => ({ id: a.id, name: a.name, kind: a.kind }));   // references only, never data
-    if (pane === S.pane) { S.log.push(e); S.log = S.log.slice(-LOG_MAX); saveLog(); renderLog(); return; }
+    if (pane === S.pane) {
+      if (rid && S.log.some(m => m.rid === rid)) return;                                       // already shown (backfill or watch)
+      S.log.push(e); S.log = S.log.slice(-LOG_MAX); saveLog(); renderLog(); return;
+    }
     let l = store.get('chat:' + pane, []); if (!Array.isArray(l)) l = [];
+    if (rid && l.some(m => m.rid === rid)) return;
     l.push(e); l = l.slice(-LOG_MAX);
     for (let i = 0; i < 6; i++) {
       try { localStorage.setItem('hv:chat:' + pane, JSON.stringify(l)); return; } catch { l = l.slice(Math.ceil(l.length / 2)); }
@@ -1831,13 +1947,17 @@ if ('serviceWorker' in navigator) {
   // replies from the server and merge any not already shown, keeping everything in time order.
   let backfillBusy = false;
   async function backfillLog() {
-    if (backfillBusy || !S.pane || S.job) return;
+    if (backfillBusy || !S.pane) return;                  // merges by id, so it is safe while a job is still pending
     backfillBusy = true;
     const pane = S.pane;
     try {
       const haveRid = new Set(S.log.filter(m => m.rid).map(m => m.rid));
       const lastAgentT = S.log.reduce((mx, m) => (m.who !== 'You' && (m.t || 0) > mx ? m.t : mx), 0);
-      const since = lastAgentT ? (lastAgentT - 2000) / 1000 : 0;          // seconds; small overlap, rid de-dups
+      const lastYouT = S.log.reduce((mx, m) => (m.who === 'You' && (m.t || 0) > mx ? m.t : mx), 0);
+      // The server stamps a reply with the time its request STARTED, so look back to our last request too,
+      // not only to the last agent line (a "still working" line would otherwise hide the reply that finished later).
+      const anchor = Math.min(...[lastAgentT, lastYouT].filter(Boolean));
+      const since = anchor ? (anchor - 2000) / 1000 : 0;                  // seconds; small overlap, rid de-dups
       const r = await fetchT('/api/replies?pane=' + encodeURIComponent(pane) + '&since=' + since, {}, 6000);
       if (!r.ok || pane !== S.pane) return;
       const j = await r.json();
@@ -2073,22 +2193,40 @@ if ('serviceWorker' in navigator) {
     } catch (e) { S.error = String(e.message || e); render(); }
   }
 
-  async function watch(id) {
+  // The job id stays in store('pendingJob') until its reply is in the chat, so a reply that finishes while the
+  // page is hidden, suspended or reloaded is fetched by id on return (recoverJob), not only by the events cursor.
+  let watchGen = 0, watchBeat = 0;
+  async function watch(id, quiet = false) {
     let pane = S.pane;           // replaced by the job's own pane (from the server) once known
+    const gen = ++watchGen;      // a newer watch() replaces this loop
     S.job = id; S.jobInfo = null; keepAwake(); render();
+    store.set('pendingJob', { id, pane });
+    const replyT0 = Date.now(); logEv('reply.start', { mode: evMode() });
     let blockedSpoken = false, progAt = 0, progAct = null;
-    while (S.job === id) {
+    let pollFails = 0;
+    while (S.job === id && gen === watchGen) {
+      watchBeat = Date.now();
       await new Promise(r => setTimeout(r, 800));
+      if (S.job !== id || gen !== watchGen) return;
+      if (Date.now() - replyT0 > 240000) {  // never wait forever: the server's late reply still arrives through the events feed
+        S.job = null; keepAwake(); render();
+        log(agentLabel(pane), 'Still working. The reply will appear here when it is done.', null, pane);
+        return;
+      }
       let j;
       try {
         const r = await fetchT('/api/job/' + id, {}, 8000);
         if (r.status === 404) {           // server restarted and forgot the task
-          S.job = null; keepAwake(); flash('Lost track of that request. Ask again.', 5000);
+          store.set('pendingJob', null); S.job = null; keepAwake(); flash('Lost track of that request. Ask again.', 5000);
           sayText('Sorry, I lost track of that one. Please ask again.'); return;
         }
         j = await r.json();
-      } catch { continue; }
-      if (S.job !== id) return;
+        pollFails = 0;
+      } catch {
+        if (++pollFails >= 30) { S.job = null; keepAwake(); render(); flash("Can't reach the server. Try again.", 5000); return; }
+        continue;
+      }
+      if (S.job !== id || gen !== watchGen) return;
       S.jobInfo = j;
       if (j.pane) pane = j.pane;
       if (j.state === 'blocked' && !blockedSpoken) {
@@ -2107,12 +2245,15 @@ if ('serviceWorker' in navigator) {
       }
       if (j.state !== 'ready' && j.segments && j.segments.length) streamPump(id, j.segments);
       if (j.state === 'ready') {
+        logEv('reply.end', { ms: Math.min(Date.now() - replyT0, 3600000) });
+        store.set('pendingJob', null);
         S.job = null; S.lastJob = id; $('replayBtn').disabled = false;
         S.bgPane = j.background_pending ? pane : null;
         (S.speechById = S.speechById || {})[id] = j.speech || '';
         log(agentLabel(pane), j.reply || '(no reply text)', null, pane, id);
         if (pane !== S.pane && isOrch(S.pane)) mirrorHeard(agentLabel(pane), j.reply || '(no reply text)');
         keepAwake(); render();
+        if (quiet) return;                                                                     // came back to it later: show it, do not read it aloud
         if (S.speaker && !S.chatOnly && j.reply_source !== 'interrupt' && strm && strm.id === id && strm.next) { await streamFinish(id, j.segments); return; }
         if (strm && strm.id === id && strm.dead && j.reply_source !== 'interrupt') return;      // the user stopped it mid-reply
         if (S.speaker && !S.chatOnly) {
@@ -2125,6 +2266,7 @@ if ('serviceWorker' in navigator) {
         return;
       }
       if (j.state === 'error' || j.state === 'cancelled') {
+        store.set('pendingJob', null);
         S.job = null; if (j.error) { S.error = j.error; }
         keepAwake(); render(); return;
       }
@@ -2132,8 +2274,19 @@ if ('serviceWorker' in navigator) {
     }
   }
 
+  // Fetch a reply whose job was still pending when this page last ran (hidden, suspended or reloaded). Shown once
+  // by its job id, not read aloud; a reply already in the chat is not added twice.
+  async function recoverJob() {
+    const p = store.get('pendingJob', null);
+    if (!p || !p.id || S.job || (p.pane && p.pane !== S.pane)) return;
+    const shown = (p.pane === S.pane ? S.log : (store.get('chat:' + p.pane, []) || [])).some(m => m.rid === p.id);
+    if (shown) { store.set('pendingJob', null); return; }
+    watch(p.id, true);
+  }
+
   // Replies the agent gives on its own (e.g. a background helper finished and it woke up).
-  const evSince = {}, evSeen = new Set(); let evQueue = [], evBusy = false;
+  const evSince = {}, evSeen = new Set(); let evQueue = [], evBusy = false, evSpeaking = false;
+  const evWho = e => e.notice ? 'App' : agentLabel(e.pane);           // Drover's own notices (e.g. folder trust) show as App
   async function pollEvents() {
     if (evBusy || document.hidden || !S.pane) return;
     evBusy = true;
@@ -2153,25 +2306,31 @@ if ('serviceWorker' in navigator) {
               evSince[pane] = Math.max(evSince[pane], e.created);
               if (evSeen.has(e.id)) continue;
               evSeen.add(e.id);
-              if (backlog) { log(agentLabel(e.pane), e.reply, null, e.pane, e.id); continue; }   // show, but do not read old replies aloud
+              // Shown at once (into the pane it came from): the cursor is saved above, so a reply that only waited
+              // in memory to be spoken would be lost if the page was suspended first.
+              log(evWho(e), e.reply, null, e.pane, e.id);
+              if (backlog) continue;                                 // show, but do not read old replies aloud
               evQueue.push(e); if (S.bgPane === e.pane) { S.bgPane = null; render(); }
             }
           }
           if (evSince[pane] !== undefined) store.set('evsince:' + pane, evSince[pane]);
         }
       }
-      // Speak queued replies only when it won't talk over the user or another reply.
+    } catch {} finally { evBusy = false; }   // the fetch is done: never hold the loop while speech plays
+    // Speak queued replies only when it won't talk over the user or another reply.
+    if (evSpeaking) return;
+    evSpeaking = true;
+    try {
       while (evQueue.length && !S.job && !userBusy() && !curSource) {
         const e = evQueue.shift();
-        log(agentLabel(e.pane), e.reply, null, e.pane, e.id);        // into the pane it came from, not the selected one
         if (e.pane !== S.pane && !isOrch(S.pane)) continue;          // only the orchestrator hears other spaces aloud
-        if (e.pane !== S.pane) mirrorHeard(agentLabel(e.pane), e.reply);   // orchestrator: show what it speaks
+        if (e.pane !== S.pane) mirrorHeard(evWho(e), e.reply);   // orchestrator: show what it speaks
         if (!S.speaker || S.muted || S.chatOnly) continue;
         try {
           await playRemote(`/api/event-audio/${e.id}.wav`, e.speech);
         } catch {}
       }
-    } catch {} finally { evBusy = false; }
+    } finally { evSpeaking = false; }
   }
   setInterval(pollEvents, 3000);
 
@@ -2188,7 +2347,7 @@ if ('serviceWorker' in navigator) {
   async function loadAgents() {
     try {
       const r = await fetch('/api/agents'); const j = await r.json();
-      if (!r.ok) throw new Error(j.error);
+      if (!r.ok || j.error) throw new Error(j.error || r.statusText);   // herdr hiccup: keep the current list
       S.agents = j.agents;
       if (!S.agents.some(a => a.pane === S.pane)) { S.pane = S.agents[0] ? S.agents[0].pane : null; loadLog(); }
       const sel = $('agentSelect'); sel.innerHTML = '';
@@ -2421,6 +2580,7 @@ if ('serviceWorker' in navigator) {
   function setMode(m) {
     if (S.capturing) { S.capturing = false; capBufs = []; }
     S.mode = m; store.set('mode', m);
+    logEv('mode.change', { mode: m === 'hands' ? 'hands' : 'voice' });
     for (const b of $('modeSeg').children) b.classList.toggle('sel', b.dataset.mode === m);
     $('smartBtn').classList.toggle('show', m === 'hands');
     $('orb').setAttribute('aria-label', m === 'hold' ? 'Hold to talk' : m === 'tap' ? 'Tap to talk' : 'Hands-free');
@@ -2462,6 +2622,8 @@ if ('serviceWorker' in navigator) {
     for (const b of $('uiSeg').children) b.classList.toggle('sel', b.dataset.ui === ui);
     if (chat) {
       stopPlayback(); closeMic(); S.capturing = false; capBufs = [];
+      discardCtx();                                    // release the output so Spotify and other audio keep playing
+      if (navigator.audioSession) navigator.audioSession.type = 'ambient';
       $('typeInput').placeholder = 'Type a message\u2026';
     } else {
       $('typeInput').placeholder = 'Type a message instead\u2026';
@@ -2469,7 +2631,7 @@ if ('serviceWorker' in navigator) {
     }
     render();
   }
-  $('uiSeg').addEventListener('click', e => { const u = e.target.dataset.ui; if (!u) return; ensureAudio(); if (u === 'spaces') { showSpaces(true); return; } showSpaces(false); applyUI(u); });
+  $('uiSeg').addEventListener('click', e => { const u = e.target.dataset.ui; if (!u) return; if (u === 'spaces') { showSpaces(true); return; } showSpaces(false); if (u !== 'chat') ensureAudio(); applyUI(u); });
 
   function applySpeaker() {
     $('spkOn').style.display = S.speaker ? '' : 'none';
@@ -2500,7 +2662,7 @@ if ('serviceWorker' in navigator) {
   // Swipe left or right over the chat to move to the next or previous project (space).
   (function swipeProjects() {
     const area = document.querySelector('.app') || document.body; let sx = 0, sy = 0, st = 0, on = false;
-    const skip = el => !!(el && el.closest && el.closest('input, textarea, select, button, #typeRow, .modes, #ideasPanel, #toolsPanel'));
+    const skip = el => !!(el && el.closest && el.closest('input, textarea, select, button, #typeRow, .modes, #ideasPanel, #toolsPanel, #usagePanel'));
     area.addEventListener('touchstart', e => { if (e.touches.length !== 1 || skip(e.target)) { on = false; return; } sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now(); on = true; }, { passive: true });
     area.addEventListener('touchend', e => {
       if (!on) return; on = false;
@@ -2521,6 +2683,10 @@ if ('serviceWorker' in navigator) {
   let hiddenAt = 0, resuming = false;
   async function reviveAudio() {
     if (!ac) return true;                              // never armed yet: nothing to repair
+    if (S.chatOnly) {                                  // chat-only: stay out of the phone's audio (Spotify keeps playing)
+      if (navigator.audioSession) navigator.audioSession.type = 'ambient';
+      return true;
+    }
     if (ac.state === 'closed') { discardCtx(); ensureAudio(); }
     if (ac.state !== 'running') { try { await Promise.race([ac.resume(), sleep(1500)]); } catch {} }
     if (ac.state !== 'running') {
@@ -2554,23 +2720,25 @@ if ('serviceWorker' in navigator) {
         else if (!ok) S.micDown = true;
       }
       evBusy = false; pollEvents();                    // restart the replies loop even if its request died while hidden
-      keepAwake(); loadAgents(); backfillLog();         // pull any reply that finished while we were away
+      if (S.job && Date.now() - watchBeat > 5000) watch(S.job);   // the job's reply loop died while hidden: restart it
+      keepAwake(); loadAgents(); backfillLog(); recoverJob();     // pull any reply that finished while we were away
     } catch {} finally { resuming = false; render(); }
   }
   async function reopenMicNow() { lastReopen = -1e9; reopening = false; await reopenMic(); }
-  document.addEventListener('visibilitychange', () => { if (document.hidden) hiddenAt = Date.now(); else resumeAll('visible'); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) hiddenAt = Date.now(); else { backfillLog(); resumeAll('visible'); } });   // backfill first: resumeAll awaits audio and can stall
+  document.addEventListener('visibilitychange', () => logEv('visibility', { state: document.hidden ? 'hidden' : 'visible' }));
   window.addEventListener('pageshow', () => resumeAll('pageshow'));
   window.addEventListener('focus', () => resumeAll('focus'));
   window.addEventListener('online', () => resumeAll('online'));
   window.addEventListener('pagehide', () => { hiddenAt = hiddenAt || Date.now(); });
   // When iOS demands a gesture, the first tap anywhere re-arms audio and the mic (the tap itself still does its normal job).
   function rearm(e) {
-    if (!ac) return;
+    if (!ac || S.chatOnly) return;                     // chat-only: no audio to re-arm
     if (ac.state === 'closed') { discardCtx(); ensureAudio(); }
-    if (ac.state !== 'running') { try { ac.resume().catch(() => {}); } catch {} unlockAudio(); }   // must be called inside the gesture
+    if (ac.state !== 'running') { logEv('audio.blocked', { why: 'ios' }); try { ac.resume().catch(() => {}); } catch {} unlockAudio(); }   // must be called inside the gesture
     else if (S.audioLocked) unlockAudio();
     S.audioLocked = false;
-    const onOrb = e && e.target && e.target.closest && e.target.closest('#orb');       // the orb's own handler opens the mic
+    const onOrb = e && e.target && e.target.closest && e.target.closest('#orb, #micRestartBtn');       // the orb and Restart mic open the mic themselves
     if (!onOrb && S.mode === 'hands' && !S.muted && !S.chatOnly && !reopening && (S.micDown || speakDucked || (micStream && !micTracksOk()))) { speakDucked = false; if (micStream) closeMic(); reopenMicNow(); }
   }
   for (const ev of ['pointerdown', 'touchend', 'click', 'keydown']) document.addEventListener(ev, rearm, true);
@@ -2578,7 +2746,7 @@ if ('serviceWorker' in navigator) {
   // Watchdog: look every second that what the screen claims is true.
   let wd = { ct: -1, since: 0, rs: 0 };
   setInterval(() => {
-    if (document.hidden || !ac) return;
+    if (document.hidden || !ac || S.chatOnly) return;
     const now = performance.now(), busy = !!(curSource || live.size);
     if (busy) {
       if (ac.state === 'running' && ac.currentTime > wd.ct + 0.05) { wd.ct = ac.currentTime; wd.since = now; wd.rs = 0; }
@@ -2720,6 +2888,7 @@ if ('serviceWorker' in navigator) {
   if (['hold', 'tap', 'hands'].includes(hp.get('mode'))) setMode(hp.get('mode'));   // otherwise the mic waits for a tap (iOS needs one)
   if (hp.get('demo') && WORDS[hp.get('demo')]) { demoState = hp.get('demo'); col = COLORS[demoState].slice(); }
   applyVoice(); loadLog(); applyUI(store.get('ui', 'voice'), true); render();   /* v3: respect the Voice/Chat choice, default voice */
+  logEv('page.load', { online: navigator.onLine, mode: evMode() });
   requestAnimationFrame(frame);
   // Installed (home-screen) pages can keep serving a stale copy. Compare against the live page and reload if it changed.
   async function checkFresh() {
@@ -2738,7 +2907,7 @@ if ('serviceWorker' in navigator) {
   checkFresh(); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkFresh(); });
   setInterval(() => { if (!document.hidden) checkFresh(); }, 60000);
 
-  loadAgents().then(backfillLog); setInterval(() => { if (!document.hidden) loadAgents(); }, 5000);
+  loadAgents().then(backfillLog).then(recoverJob); setInterval(() => { if (!document.hidden) loadAgents(); }, 5000);
   // After a reload the decoded audio is gone but the server still holds the last reply's audio; enable Replay for it.
   (async () => { try { if (S.pane && (await fetchT('/api/last-reply?pane=' + encodeURIComponent(S.pane), {}, 6000)).ok) $('replayBtn').disabled = false; } catch {} })();
 })();
@@ -3122,6 +3291,86 @@ if ('serviceWorker' in navigator) {
   btn.onclick=()=>{panel.style.display='block';load();};
   document.getElementById('ideasClose').onclick=()=>{panel.style.display='none';};
   panel.addEventListener('click',e=>{if(e.target===panel)panel.style.display='none';});
+})();
+</script>
+<div id="usagePanel" aria-hidden="false">
+  <div class="usage-card" role="dialog" aria-modal="true" aria-labelledby="usageTitle">
+    <div class="usage-head"><b id="usageTitle">Usage</b><button id="usageClose" class="usage-close" type="button" aria-label="Close usage">&times;</button></div>
+    <p style="color:var(--muted);font-size:13px;margin:6px 0 0">How much of each subscription's time window is used.</p>
+    <div id="usageBody" class="usage-cols">Loading...</div>
+  </div>
+</div>
+<script>
+(function(){
+  const btn=document.getElementById('usageBtn'), panel=document.getElementById('usagePanel'),
+        card=panel.querySelector('.usage-card'), body=document.getElementById('usageBody'),
+        closeBtn=document.getElementById('usageClose'), menuBtn=document.getElementById('v3menuBtn');
+  function el(tag,cls,text){ const n=document.createElement(tag); if(cls) n.className=cls; if(text!=null) n.textContent=text; return n; }
+  function plural(n,one,many){ return n+' '+(n===1?one:many); }
+  // Reset time in words, e.g. "resets in 2 hours"; empty when unknown.
+  function resetWords(iso){
+    const t=Date.parse(iso||''); if(!isFinite(t)) return 'reset time unknown';
+    const mins=Math.round((t-Date.now())/60000);
+    if(mins<0) return 'reset time has passed (older data)';
+    if(mins===0) return 'resets now';
+    if(mins<60) return 'resets in '+plural(mins,'minute','minutes');
+    const hrs=Math.round(mins/60);
+    if(hrs<48) return 'resets in '+plural(hrs,'hour','hours');
+    return 'resets in '+plural(Math.round(hrs/24),'day','days');
+  }
+  function render(j){
+    body.textContent='';
+    (j.providers||[]).forEach(p=>{
+      const col=el('div','usage-col'); col.appendChild(el('h3',null,p.name||'Provider'));
+      const wins=p.windows||[];
+      if(!wins.length) col.appendChild(el('div','usage-na',p.note||'not available yet'));
+      wins.forEach(w=>{
+        const wrap=el('div','usage-win'); wrap.appendChild(el('div','lbl',w.label||'Window'));
+        if(typeof w.used_percent==='number'){
+          const bar=el('div','usage-bar'); bar.setAttribute('role','meter');
+          bar.setAttribute('aria-valuemin','0'); bar.setAttribute('aria-valuemax','100');
+          bar.setAttribute('aria-valuenow',String(Math.round(w.used_percent)));
+          bar.setAttribute('aria-label',(p.name||'')+' '+(w.label||'')+' used');
+          const fill=el('i'); fill.style.width=Math.min(100,Math.max(0,w.used_percent))+'%';
+          bar.appendChild(fill); wrap.appendChild(bar);
+          wrap.appendChild(el('div','pct',Math.round(w.used_percent)+'% used'));
+        } else if(w.status){
+          const word=w.status==='rejected'?'Limit reached':(w.status==='allowed'?'Within limit':'Status: '+w.status);
+          wrap.appendChild(el('div','pct',word));
+        }
+        if(w.resets_at||w.used_percent==null) wrap.appendChild(el('div','reset',resetWords(w.resets_at)));
+        col.appendChild(wrap);
+      });
+      body.appendChild(col);
+    });
+  }
+  async function load(){
+    body.textContent='Loading...';
+    try{
+      const r=await fetch('/api/quotas',{cache:'no-store'}); if(!r.ok) throw new Error('quotas');
+      render(await r.json());
+    }catch(e){ body.textContent='Could not load usage.'; }
+  }
+  function open(){
+    if(menuBtn){ document.body.classList.remove('v3menu'); menuBtn.setAttribute('aria-expanded','false'); }
+    panel.classList.add('open'); load(); closeBtn.focus();
+  }
+  function close(){
+    if(!panel.classList.contains('open')) return;
+    panel.classList.remove('open'); (menuBtn||btn).focus();
+  }
+  btn.addEventListener('click',open);
+  closeBtn.addEventListener('click',close);
+  panel.addEventListener('click',e=>{ if(e.target===panel) close(); });          // tap outside the card closes
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape') close(); });
+  card.addEventListener('keydown',e=>{                                            // keep Tab inside the dialog
+    if(e.key!=='Tab') return;
+    const f=[...card.querySelectorAll('button,[href],input,[tabindex]:not([tabindex="-1"])')];
+    if(!f.length) return;
+    const first=f[0], last=f[f.length-1];
+    if(e.shiftKey && document.activeElement===first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement===last){ e.preventDefault(); first.focus(); }
+  });
 })();
 </script>
 <div id="reviewPanel" style="display:none;position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6)">

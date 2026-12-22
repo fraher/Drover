@@ -33,6 +33,34 @@ Registered tools run only through an explicit confirm step, are sent to the agen
 re-interpreted as chat), and the confirmation is bound to the exact command previewed — a change to the tool
 registry between preview and confirm cancels the run rather than sending something else.
 
+## Folder-trust prompts can be answered for you
+
+Claude Code (and possibly Codex and Antigravity) ask whether to trust a folder the first time an agent starts in
+it. Saying yes lets that folder's project settings, hooks and MCP servers run. Drover answers this one question
+**yes** on your behalf, but only when all of these hold:
+
+1. The screen is the harness's **folder-trust dialog**, matched by its own question and its exact option labels
+   (for Claude Code: "Quick safety check: Is this a project you created or one you trust?" with only
+   "Yes, I trust this folder" and "No, exit"). Permission, tool-approval and every other prompt are never touched.
+   Variants that trust more than the folder (Claude's "trust this folder and its repository" or "every listed
+   worktree") are left for you.
+2. The **same herdr workspace** (project) has another pane running the **same harness** that is past its own trust
+   dialog: idle, done or working, and not showing a trust dialog itself.
+3. That pane's working folder, as herdr reports it and with symlinks and `..` resolved, is the blocked pane's folder
+   or a **parent** of it, inside your home folder and not the home folder itself. If the dialog names a workspace
+   or repository folder, it must agree with this.
+
+Drover then moves the selection to the yes option, re-reads the screen to check it is selected, and only then
+presses Enter. It writes a line to the server log and shows a notice in that project's chat (spoken if you are
+listening) naming the pane, the folder, and the pane that already trusted it. If any check fails, the prompt is left
+for you as before. Turn it off with **Settings → Your projects → Auto-accept folder trust** (or
+`HV_AUTO_TRUST=off`); it is on by default.
+
+Drover only looks when herdr says to. It listens to herdr's event stream on herdr's own socket and reads a pane's
+screen only when a newly started agent pane turns blocked (or, for Codex, shows its trust question), plus one scan
+of herdr's agent list at startup. A pane that has been idle, working or done since it started is never read for
+this again. If the event stream is unavailable, Drover falls back to one scan a minute and logs the switch.
+
 ## Dependencies
 
 Front-end libraries (marked, KaTeX, DOMPurify) load from cdnjs pinned with Subresource Integrity hashes, under
